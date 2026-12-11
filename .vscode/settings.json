@@ -1,5 +1,6 @@
 {
-    "devin.defaultModel": "gemini-4-hydrogen-low",
-    "devin.defaultThoughtLevel": "medium",
-    "devin.defaultSpeed": "standard"
+    "devin.defaultModel": "gemini-4-neon-high",
+    "devin.defaultThoughtLevel": "low",
+    "devin.defaultSpeed": "",
+    "devin.implicitContext.enabled": false
 }
