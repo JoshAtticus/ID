@@ -113,7 +113,7 @@
 
     {#if section === 'privacy' || section === 'legal'}
       <h1>Privacy Policy</h1>
-      <p class="updated">Last updated: Mar 8, 2026</p>
+      <p class="updated">Last updated: Dec 12, 2026</p>
 
       <h2>1. Introduction</h2>
       <p>
@@ -124,7 +124,7 @@
       <h2>2. Information We Collect</h2>
       <p>
         We may collect personal information from you such as your name, email address, and date of
-        birth when you register for an account. Plausible Analytics is also used to collect
+        birth when you register for an account. Umami Analytics is also used to collect
         statistical information about your use of the service.
       </p>
 
