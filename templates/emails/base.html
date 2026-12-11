@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:opsz,wght@6..144,400..700&family=Unbounded:wght@600&display=swap" rel="stylesheet">
+  <style>
+    body {
+      margin: 0;
+      padding: 32px 16px;
+      background-color: #111318;
+      color: #e2e2e9;
+      font-family: 'Google Sans Flex', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .card {
+      max-width: 560px;
+      margin: 0 auto;
+      background-color: #1d2024;
+      border: 1px solid #33353a;
+      border-radius: 28px;
+      padding: 36px 32px 28px;
+    }
+    .brand-chip {
+      display: inline-block;
+      background-color: #0842a0;
+      color: #d3e3fd;
+      border-radius: 9999px;
+      padding: 6px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 20px;
+    }
+    .brand-chip img {
+      width: 16px;
+      height: 16px;
+      vertical-align: -3px;
+      margin-right: 6px;
+    }
+    .wordmark {
+      font-family: 'Unbounded', 'Google Sans Flex', sans-serif;
+      letter-spacing: -0.02em;
+    }
+    h1 {
+      margin: 0 0 14px;
+      font-size: 26px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: #e2e2e9;
+      line-height: 1.25;
+    }
+    p {
+      margin: 0 0 14px;
+      font-size: 15px;
+      line-height: 1.6;
+      color: #c4c6d0;
+    }
+    p strong {
+      color: #e2e2e9;
+    }
+    .code-box {
+      background-color: #282a2f;
+      border: 1.5px solid #a8c7fa;
+      border-radius: 20px;
+      padding: 24px 16px;
+      text-align: center;
+      font-size: 34px;
+      font-weight: 700;
+      letter-spacing: 10px;
+      color: #a8c7fa;
+      margin: 22px 0;
+    }
+    .tonal-box {
+      background-color: #282a2f;
+      border-radius: 18px;
+      padding: 18px 20px;
+      margin: 20px 0;
+    }
+    .tonal-box p:last-child {
+      margin-bottom: 0;
+    }
+    .box-primary {
+      background-color: #162a4a;
+      border: 1px solid rgba(168, 199, 250, 0.25);
+    }
+    .box-success {
+      background-color: #163322;
+      border: 1px solid rgba(141, 216, 154, 0.25);
+    }
+    .box-warning {
+      background-color: #362908;
+      border: 1px solid rgba(246, 201, 107, 0.28);
+    }
+    .box-danger {
+      background-color: #3d1216;
+      border: 1px solid rgba(255, 180, 171, 0.28);
+    }
+    .btn {
+      display: inline-block;
+      background-color: #a8c7fa;
+      color: #062e6f !important;
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 600;
+      padding: 13px 28px;
+      border-radius: 9999px;
+      margin: 14px 0 20px;
+    }
+    .footer {
+      margin-top: 28px;
+      padding-top: 20px;
+      border-top: 1px solid #33353a;
+      font-size: 12px;
+      line-height: 1.5;
+      color: #8e9099;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand-chip">
+      <img src="https://joshattic.us/_astro/cube.DDWGWCGk.svg" alt="JoshAtticusID" />
+      <span class="wordmark">JoshAtticusID</span>
+    </div>
+    {% block content %}{% endblock %}
+    <div class="footer">
+      {% block footer %}{% endblock %}
+    </div>
+  </div>
+</body>
+</html>
