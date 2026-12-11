@@ -53,6 +53,8 @@
   let linkedApps = $state<any[]>([]);
   let featuredApps = $state<any[]>([]);
   let launcherLoaded = $state(false);
+  let launcherLoading = $state(false);
+  let loadedIcons = $state<Record<string, boolean>>({});
 
   const PREFS_KEY = 'joshatticus_launcher_prefs_v1';
   let prefs = $state<LauncherPrefs>({ sort: 'recent_used', pinned: [], order: [] });
@@ -163,18 +165,36 @@
     savePrefs();
   }
 
+  function preloadIcons(list: any[]) {
+    for (const app of list) {
+      if (!app?.icon || loadedIcons[app.icon]) continue;
+      const img = new Image();
+      img.onload = () => {
+        loadedIcons = { ...loadedIcons, [app.icon]: true };
+      };
+      img.src = app.icon;
+      if (img.complete) {
+        loadedIcons = { ...loadedIcons, [app.icon]: true };
+      }
+    }
+  }
+
   async function ensureLauncherLoaded() {
-    if (launcherLoaded) return;
-    launcherLoaded = true;
+    if (launcherLoaded || launcherLoading) return;
+    launcherLoading = true;
     try {
       const res = await apiFetch('/account/launcher-apps');
       if (res.ok) {
         const data = await res.json();
         linkedApps = data.linked || [];
         featuredApps = data.featured || [];
+        preloadIcons([...linkedApps, ...featuredApps]);
       }
+      launcherLoaded = true;
     } catch {
       // ignore
+    } finally {
+      launcherLoading = false;
     }
   }
 
@@ -220,6 +240,10 @@
         localAvatar = d.profile_picture || '';
       }
     }
+    // Prefetch launcher apps and icons after initial page load
+    setTimeout(() => {
+      ensureLauncherLoaded();
+    }, 150);
   });
 </script>
 
@@ -295,7 +319,15 @@
                   >
                     <span class="material-symbols-rounded" style="font-size: 14px;">keep</span>
                   </button>
-                  <img src={app.icon} alt={app.name} class="app-icon" />
+                  <div class="app-icon-box" class:shimmer={!loadedIcons[app.icon]}>
+                    <img
+                      src={app.icon}
+                      alt={app.name}
+                      class="app-icon"
+                      class:loaded={loadedIcons[app.icon]}
+                      onload={() => (loadedIcons = { ...loadedIcons, [app.icon]: true })}
+                    />
+                  </div>
                   <span class="app-label" title={app.name}>{app.short_name || app.name}</span>
                   <div class="reorder-btns">
                     <button disabled={i === 0} onclick={() => moveApp(app.id, -1)} aria-label="Move left">
@@ -315,7 +347,15 @@
                   {#if prefs.pinned.includes(app.id)}
                     <span class="pin-dot" title="Pinned"></span>
                   {/if}
-                  <img src={app.icon} alt={app.name} class="app-icon" />
+                  <div class="app-icon-box" class:shimmer={!loadedIcons[app.icon]}>
+                    <img
+                      src={app.icon}
+                      alt={app.name}
+                      class="app-icon"
+                      class:loaded={loadedIcons[app.icon]}
+                      onload={() => (loadedIcons = { ...loadedIcons, [app.icon]: true })}
+                    />
+                  </div>
                   <span class="app-label" title={app.name}>{app.short_name || app.name}</span>
                 </a>
               {/if}
@@ -331,14 +371,31 @@
           <div class="apps-grid">
             {#each featuredApps as app}
               <a class="app-tile" href={app.url} rel="noopener noreferrer">
-                <img src={app.icon} alt={app.name} class="app-icon" />
+                <div class="app-icon-box" class:shimmer={!loadedIcons[app.icon]}>
+                  <img
+                    src={app.icon}
+                    alt={app.name}
+                    class="app-icon"
+                    class:loaded={loadedIcons[app.icon]}
+                    onload={() => (loadedIcons = { ...loadedIcons, [app.icon]: true })}
+                  />
+                </div>
                 <span class="app-label" title={app.name}>{app.short_name || app.name}</span>
               </a>
             {/each}
           </div>
         {/if}
 
-        {#if sortedLinked.length === 0 && featuredApps.length === 0}
+        {#if launcherLoading && !launcherLoaded}
+          <div class="apps-grid">
+            {#each [0, 1, 2] as _}
+              <div class="app-tile">
+                <div class="icon-skeleton shimmer"></div>
+                <div class="label-skeleton shimmer"></div>
+              </div>
+            {/each}
+          </div>
+        {:else if sortedLinked.length === 0 && featuredApps.length === 0}
           <div class="empty-launcher">
             <span class="material-symbols-rounded" style="font-size: 32px; opacity: 0.45;">apps</span>
             <p>No verified apps available yet.</p>
@@ -639,11 +696,59 @@
     cursor: not-allowed;
   }
 
+  .app-icon-box {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    overflow: hidden;
+    background-color: var(--md-sys-color-surface-container-highest);
+  }
+
   .app-icon {
     width: 44px;
     height: 44px;
     border-radius: 12px;
     object-fit: cover;
+    display: block;
+    opacity: 0;
+    transition: opacity 0.22s ease;
+  }
+
+  .app-icon.loaded {
+    opacity: 1;
+  }
+
+  .icon-skeleton {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+  }
+
+  .label-skeleton {
+    width: 56px;
+    height: 10px;
+    border-radius: 6px;
+    margin-top: 2px;
+  }
+
+  .shimmer {
+    background: linear-gradient(
+      90deg,
+      var(--md-sys-color-surface-container) 25%,
+      var(--md-sys-color-surface-container-highest) 50%,
+      var(--md-sys-color-surface-container) 75%
+    );
+    background-size: 200% 100%;
+    animation: m3Shimmer 1.3s ease-in-out infinite;
+  }
+
+  @keyframes m3Shimmer {
+    0% {
+      background-position: 200% 0;
+    }
+    100% {
+      background-position: -200% 0;
+    }
   }
 
   .app-label {
