@@ -65,6 +65,7 @@
         }
 
         .login-container {
+            display: none;
             width: 448px;
             padding: 48px 40px 36px;
             border: var(--tile-border);
@@ -351,7 +352,9 @@
                     const authStatus = await checkAuthResponse.json();
                     if (authStatus.authorized && !authStatus.requires_consent) {
                         // Auto-authorize
-                        document.querySelector('.login-container').innerHTML = '<h2>Redirecting...</h2><p>You are being redirected back to the application.</p>';
+                        const container = document.querySelector('.login-container');
+                        container.innerHTML = '<h2>Redirecting...</h2><p>You are being redirected back to the application.</p>';
+                        container.style.display = 'block';
                         authorize();
                         return;
                     }
@@ -426,6 +429,8 @@
                     div.appendChild(label);
                     scopeItems.appendChild(div);
                 });
+
+                document.querySelector('.login-container').style.display = 'block';
 
             } catch (error) {
                 console.error('Error loading page:', error);

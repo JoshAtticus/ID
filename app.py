@@ -4,6 +4,8 @@ import jwt
 from werkzeug.security import generate_password_hash, check_password_hash
 import os
 import re
+import hashlib
+from html import escape as html_escape
 from werkzeug.utils import secure_filename
 from datetime import datetime, timedelta, timezone
 import uuid
@@ -136,7 +138,7 @@ def openid_configuration():
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code"],
         "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": ["HS256", "RS256"],
+        "id_token_signing_alg_values_supported": ["RS256"],
         "scopes_supported": list(OAUTH_SCOPES.keys()),
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
         "claims_supported": ["sub", "name", "email", "email_verified", "picture", "birthdate"],
@@ -189,6 +191,7 @@ class EmailVerification(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     email = db.Column(db.String(100), nullable=False)
     code = db.Column(db.String(6), nullable=False)
+    attempts = db.Column(db.Integer, default=0)  # failed verification attempts
     created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     expires_at = db.Column(db.DateTime(timezone=True))
     verified = db.Column(db.Boolean, default=False)
@@ -199,9 +202,20 @@ class PasswordReset(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     email = db.Column(db.String(100), nullable=False)
     code = db.Column(db.String(6), nullable=False)
+    attempts = db.Column(db.Integer, default=0)  # failed verification attempts
     created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     expires_at = db.Column(db.DateTime(timezone=True))
     used = db.Column(db.Boolean, default=False)
+
+
+class RateLimitAttempt(db.Model):
+    """DB-backed rate limiting so limits are shared across all gunicorn workers."""
+    __tablename__ = "rate_limit_attempt"
+    id = db.Column(db.Integer, primary_key=True)
+    key = db.Column(db.String(255), nullable=False, index=True)
+    timestamp = db.Column(
+        db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
 
 
 class Session(db.Model):
@@ -257,6 +271,7 @@ class OAuthAuthorization(db.Model):
     )
     last_used = db.Column(db.DateTime(timezone=True))
     usage_count = db.Column(db.Integer, default=0)
+    expires_at = db.Column(db.DateTime(timezone=True))  # access tokens expire after 1 hour
 
 
 class OAuthCode(db.Model):
@@ -268,9 +283,147 @@ class OAuthCode(db.Model):
     redirect_uri = db.Column(db.String(500), nullable=False)
     scopes = db.Column(db.String(500), nullable=False)
     state = db.Column(db.String(255))
+    code_challenge = db.Column(db.String(128))  # PKCE S256 challenge (optional for confidential clients)
+    code_challenge_method = db.Column(db.String(10))
     created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     used = db.Column(db.Boolean, default=False)
     expires_at = db.Column(db.DateTime(timezone=True))
+
+
+def normalize_token(raw):
+    """Strip an optional 'Bearer ' prefix from an Authorization header value."""
+    if not raw:
+        return None
+    raw = raw.strip()
+    if raw.startswith("Bearer "):
+        return raw[7:].strip()
+    return raw or None
+
+
+def validate_session(raw_token):
+    """Decode a JWT AND verify it maps to a session that still exists.
+
+    Returns (payload_dict, user) on success, or (None, None) when the token is
+    invalid, expired, or its session has been revoked (logged out / password
+    reset). All authenticated endpoints must use this instead of decoding the
+    JWT directly, otherwise revoked sessions would keep working.
+    """
+    token = normalize_token(raw_token)
+    if not token:
+        return None, None
+    try:
+        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
+    except jwt.InvalidTokenError:
+        return None, None
+    if not Session.query.filter_by(token=token, user_id=data.get("user_id")).first():
+        # Session was ended (user logout, password reset, admin action)
+        return None, None
+    update_session_activity(token)
+    user = User.query.get(data["user_id"])
+    if not user:
+        return None, None
+    return data, user
+
+
+def client_ip():
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.remote_addr or "unknown"
+
+
+def rate_limit_check(key, max_attempts, window_seconds):
+    """Return True if the caller should be blocked (limit already reached)."""
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=window_seconds)
+    count = RateLimitAttempt.query.filter(
+        RateLimitAttempt.key == key,
+        RateLimitAttempt.timestamp >= cutoff,
+    ).count()
+    return count >= max_attempts
+
+
+def rate_limit_hit(key):
+    """Record one attempt against a rate-limit key and prune stale rows."""
+    try:
+        now = datetime.now(timezone.utc)
+        db.session.add(RateLimitAttempt(key=str(key)[:255], timestamp=now))
+        # Opportunistic cleanup: rows older than 24h can never block again
+        RateLimitAttempt.query.filter(
+            RateLimitAttempt.timestamp < now - timedelta(hours=24)
+        ).delete(synchronize_session=False)
+        db.session.commit()
+    except Exception as e:
+        print(f"Rate limit recording error: {e}")
+        db.session.rollback()
+
+
+def register_code_failure(record, max_attempts=5):
+    """Count a wrong verification/reset code; invalidate after too many tries.
+
+    Returns True once the record has been invalidated."""
+    record.attempts = (record.attempts or 0) + 1
+    if record.attempts >= max_attempts:
+        db.session.delete(record)
+        db.session.commit()
+        return True
+    db.session.commit()
+    return False
+
+
+def redirect_uri_allowed(redirect_uri, registered_uris):
+    """Exact-match a redirect URI against the registered list (RFC 6749 3.1.2).
+
+    Prefix/path matching is intentionally NOT used: it would allow sibling
+    paths like /auth/evil to pass validation on a registered /auth URI."""
+    if not redirect_uri:
+        return False
+    try:
+        parsed = urlparse(redirect_uri)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        if parsed.fragment:  # fragments are forbidden in redirect URIs
+            return False
+    except ValueError:
+        return False
+    return redirect_uri in [u.strip() for u in registered_uris]
+
+
+def authenticate_client():
+    """Authenticate an OAuth client via HTTP Basic auth or form body.
+
+    Returns the OAuthApp row on success, or None."""
+    client_id = None
+    client_secret = None
+    auth_header = request.headers.get("Authorization")
+    if auth_header and auth_header.startswith("Basic "):
+        try:
+            decoded = base64.b64decode(auth_header.split(" ", 1)[1]).decode("utf-8")
+            client_id, client_secret = decoded.split(":", 1)
+        except Exception:
+            return None
+    if not client_id:
+        client_id = request.form.get("client_id")
+        client_secret = request.form.get("client_secret")
+    if not client_id or not client_secret:
+        return None
+    return OAuthApp.query.filter_by(client_id=client_id, client_secret=client_secret).first()
+
+
+def oauth_access_token_expired(auth):
+    """Check whether an OAuthAuthorization access token has expired."""
+    if auth.expires_at is None:
+        return False
+    expires_at = auth.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at < datetime.now(timezone.utc)
+
+
+def is_safe_redirect_path(url):
+    """Only allow relative same-origin redirect targets (prevents open redirects)."""
+    if not url:
+        return False
+    return url.startswith("/") and not url.startswith("//") and "\\" not in url
 
 
 # Add this utility function after the model definitions
@@ -339,14 +492,15 @@ def render_legacy_index_page(error=None, info=None, next_url="", email=""):
     with open(filepath, "r", encoding="utf-8") as f:
         html = f.read()
 
-    error_box = f'<div class="error-message"><strong>Error:</strong> {error}</div>' if error else ''
-    info_box = f'<div class="info-message">{info}</div>' if info else ''
-    next_field = f'<input type="hidden" name="next" value="{next_url}">' if next_url else ''
+    # All interpolated values are HTML-escaped to prevent reflected XSS
+    error_box = f'<div class="error-message"><strong>Error:</strong> {html_escape(str(error))}</div>' if error else ''
+    info_box = f'<div class="info-message">{html_escape(str(info))}</div>' if info else ''
+    next_field = f'<input type="hidden" name="next" value="{html_escape(next_url, quote=True)}">' if next_url else ''
 
     html = html.replace("<!--ERROR_BOX-->", error_box)
     html = html.replace("<!--INFO_BOX-->", info_box)
     html = html.replace("<!--NEXT_FIELD-->", next_field)
-    html = html.replace("<!--EMAIL_VAL-->", email or "")
+    html = html.replace("<!--EMAIL_VAL-->", html_escape(email or "", quote=True))
     return html
 
 def render_legacy_authorize_page(oauth_app, client_id, redirect_uri, scope, state, user=None, error=None):
@@ -361,19 +515,20 @@ def render_legacy_authorize_page(oauth_app, client_id, redirect_uri, scope, stat
     scopes_html = ""
     for s in requested_scopes:
         desc = OAUTH_SCOPES.get(s, s)
-        scopes_html += f'<li class="scope-item">{desc}</li>\n'
+        scopes_html += f'<li class="scope-item">{html_escape(str(desc))}</li>\n'
 
-    user_bar = f'<div class="user-signed-in">Signed in as <strong>{user.email}</strong></div>' if user else ''
-    error_box = f'<div class="error-message"><strong>Error:</strong> {error}</div>' if error else ''
+    user_bar = f'<div class="user-signed-in">Signed in as <strong>{html_escape(user.email)}</strong></div>' if user else ''
+    error_box = f'<div class="error-message"><strong>Error:</strong> {html_escape(str(error))}</div>' if error else ''
 
-    html = html.replace("<!--APP_NAME-->", app_name)
+    # All interpolated values are HTML-escaped to prevent reflected XSS
+    html = html.replace("<!--APP_NAME-->", html_escape(app_name))
     html = html.replace("<!--VERIFIED_BADGE-->", verified_badge)
     html = html.replace("<!--SCOPES_LIST-->", scopes_html)
-    html = html.replace("<!--CLIENT_ID-->", client_id or "")
-    html = html.replace("<!--REDIRECT_URI-->", redirect_uri or "")
-    html = html.replace("<!--SCOPE-->", scope or "")
-    html = html.replace("<!--STATE-->", state or "")
-    html = html.replace("<!--CANCEL_URL-->", redirect_uri or "#")
+    html = html.replace("<!--CLIENT_ID-->", html_escape(client_id or ""))
+    html = html.replace("<!--REDIRECT_URI-->", html_escape(redirect_uri or "", quote=True))
+    html = html.replace("<!--SCOPE-->", html_escape(scope or "", quote=True))
+    html = html.replace("<!--STATE-->", html_escape(state or "", quote=True))
+    html = html.replace("<!--CANCEL_URL-->", html_escape(redirect_uri or "#", quote=True))
     html = html.replace("<!--USER_INFO_BAR-->", user_bar)
     html = html.replace("<!--ERROR_BOX-->", error_box)
     return html
@@ -418,16 +573,8 @@ def calculate_security_score(user, sessions):
             'description': 'Consider ending sessions on devices you haven\'t used recently'
         })
     
-    # Add password check
-    if is_common_password(user.password_hash):
-        score -= 10.0
-        reasons.append({
-            'reason': 'Using a common password',
-            'impact': '-10.0',
-            'action': 'change_password',
-            'description': 'Your password is one of the most commonly used passwords. Change it immediately!'
-        })
-    
+    # NOTE: we cannot check whether the plaintext password is common after it
+    # has been hashed - that check belongs at signup/password-change time.
     return max(0, round(score, 1)), reasons
 
 # Add this function after other utility functions
@@ -624,12 +771,10 @@ def send_app_verified_email(owner_email, app_name):
 
         text_content = render_template('emails/app_verified.txt', owner_name=owner_name, app_name=app_name)
         html_content = render_template('emails/app_verified.html', owner_name=owner_name, app_name=app_name)
-        
+
         send_email(owner_email, f"Your App '{app_name}' Is Now Verified!", text_content, html_content)
     except Exception as e:
         print(f"Error sending app verified email: {str(e)}")
-    
-    send_email(owner_email, f"Your App '{app_name}' Is Now Verified!", text_content, html_content)
 
 
 def send_app_unverified_email(owner_email, app_name, reason):
@@ -714,13 +859,21 @@ def create_account():
     if User.query.filter_by(email=email).first():
         return jsonify({"message": "Email already exists"}), 409
 
+    # Brute-force protection on the 6-digit signup verification code
+    signup_ip = client_ip()
+    signup_rl_key = f"signup:{(email or '').lower().strip()}:{signup_ip}"
+    if rate_limit_check(signup_rl_key, 10, 900):
+        return jsonify({"message": "Too many attempts. Please try again later."}), 429
+
     verification = EmailVerification.query.filter_by(
         email=email,
-        code=verification_code,
         verified=False
     ).first()
 
-    if not verification:
+    if not verification or verification.code != verification_code:
+        if verification:
+            register_code_failure(verification)
+        rate_limit_hit(signup_rl_key)
         return jsonify({"message": "Invalid verification code"}), 400
 
     if datetime.now(timezone.utc) > verification.expires_at.replace(tzinfo=timezone.utc):
@@ -764,6 +917,19 @@ def create_account():
             app.config["SECRET_KEY"],
             algorithm="HS256"
         )
+
+        # Persist a session row so the auto-login token is revocable like any other
+        auto_login_time = datetime.now(timezone.utc)
+        db.session.add(Session(
+            id=str(uuid.uuid4()),
+            user_id=new_user.id,
+            token=token,
+            device_name=request.headers.get("User-Agent", "Unknown Device"),
+            location="Unknown Location",
+            last_active=auto_login_time,
+            created_at=auto_login_time,
+        ))
+        db.session.commit()
         
         return jsonify({
             "message": "Account created successfully",
@@ -781,6 +947,11 @@ def send_verification():
 
     if not email or "@" not in email or len(email) > 100:
         return jsonify({"message": "Invalid email format"}), 400
+
+    # Limit code-sending to prevent mail bombing and code-guessing assistance
+    ip = client_ip()
+    if rate_limit_check(f"sendver:ip:{ip}", 10, 3600) or rate_limit_check(f"sendver:email:{email.lower().strip()}", 5, 3600):
+        return jsonify({"message": "Too many verification requests. Please try again later."}), 429
 
     if User.query.filter_by(email=email).first():
         return jsonify({"message": "Email already exists"}), 409
@@ -825,13 +996,21 @@ def check_verification():
     if len(code) != 6:
         return jsonify({"valid": False, "message": "Code must be 6 digits"}), 400
 
+    # Brute-force protection on the 6-digit code space
+    ip = client_ip()
+    if rate_limit_check(f"codever:ip:{ip}", 20, 900) or rate_limit_check(f"codever:email:{email.lower()}", 10, 900):
+        return jsonify({"valid": False, "message": "Too many attempts. Please try again later."}), 429
+
     verification = EmailVerification.query.filter_by(
         email=email,
-        code=code,
         verified=False
     ).first()
 
-    if not verification:
+    if not verification or verification.code != code:
+        if verification:
+            register_code_failure(verification)
+        rate_limit_hit(f"codever:ip:{ip}")
+        rate_limit_hit(f"codever:email:{email.lower()}")
         return jsonify({"valid": False, "message": "Invalid verification code"}), 400
 
     if datetime.now(timezone.utc) > verification.expires_at.replace(tzinfo=timezone.utc):
@@ -846,6 +1025,13 @@ def login():
     email = data.get("email")
     password = data.get("password")
     remember_me = data.get("remember_me", False)
+
+    # Brute-force protection: 5 failures / 5 min per account, 30 / 15 min per IP
+    ip = client_ip()
+    email_rl_key = f"login:email:{(email or '').lower().strip()}"
+    ip_rl_key = f"login:ip:{ip}"
+    if rate_limit_check(email_rl_key, 5, 300) or rate_limit_check(ip_rl_key, 30, 900):
+        return jsonify({"message": "Too many login attempts. Please try again later."}), 429
 
     user = User.query.filter_by(email=email).first()
 
@@ -891,6 +1077,9 @@ def login():
             }
         })
 
+    # Record failed login for brute-force protection
+    rate_limit_hit(email_rl_key)
+    rate_limit_hit(ip_rl_key)
     return jsonify({"message": "Invalid credentials"}), 401
 
 
@@ -902,6 +1091,11 @@ def request_password_reset():
 
     if not email or "@" not in email or len(email) > 100:
         return jsonify({"message": "Invalid email format"}), 400
+
+    # Limit reset-code requests (prevents mail bombing)
+    ip = client_ip()
+    if rate_limit_check(f"pwreset:ip:{ip}", 10, 3600) or rate_limit_check(f"pwreset:email:{email.lower().strip()}", 5, 3600):
+        return jsonify({"message": "Too many reset requests. Please try again later."}), 429
 
     user = User.query.filter_by(email=email).first()
     if not user:
@@ -952,13 +1146,20 @@ def verify_password_reset():
     if len(code) != 6:
         return jsonify({"valid": False, "message": "Code must be 6 digits"}), 400
 
+    # Brute-force protection on the 6-digit reset code
+    ip = client_ip()
+    if rate_limit_check(f"resetver:ip:{ip}", 20, 900):
+        return jsonify({"valid": False, "message": "Too many attempts. Please try again later."}), 429
+
     reset_request = PasswordReset.query.filter_by(
         email=email,
-        code=code,
         used=False
     ).first()
 
-    if not reset_request:
+    if not reset_request or reset_request.code != code:
+        if reset_request:
+            register_code_failure(reset_request)
+        rate_limit_hit(f"resetver:ip:{ip}")
         return jsonify({"valid": False, "message": "Invalid reset code"}), 400
 
     if datetime.now(timezone.utc) > reset_request.expires_at.replace(tzinfo=timezone.utc):
@@ -983,14 +1184,20 @@ def complete_password_reset():
     if not valid:
         return jsonify({"message": msg}), 400
 
-    # Find the reset request
+    # Find the reset request (with brute-force protection)
+    ip = client_ip()
+    if rate_limit_check(f"resetver:ip:{ip}", 20, 900):
+        return jsonify({"message": "Too many attempts. Please try again later."}), 429
+
     reset_request = PasswordReset.query.filter_by(
         email=email,
-        code=code,
         used=False
     ).first()
 
-    if not reset_request:
+    if not reset_request or reset_request.code != code:
+        if reset_request:
+            register_code_failure(reset_request)
+        rate_limit_hit(f"resetver:ip:{ip}")
         return jsonify({"message": "Invalid reset code"}), 400
 
     if datetime.now(timezone.utc) > reset_request.expires_at.replace(tzinfo=timezone.utc):
@@ -1019,6 +1226,11 @@ def complete_password_reset():
 
 @app.route("/account/exists", methods=["POST"])
 def check_user():
+    # Rate limit to slow down account enumeration
+    ip = client_ip()
+    if rate_limit_check(f"exists:ip:{ip}", 30, 3600):
+        return jsonify({"message": "Too many requests. Please try again later."}), 429
+
     data = request.get_json()
     email = data.get("email")
 
@@ -1032,9 +1244,10 @@ def check_user():
 def verify():
     token = request.get_json().get("token")
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        update_session_activity(token)  # Add this line
-        return jsonify({"user_id": data["user_id"]})
+        data, _vs_user = validate_session(token)
+        if not _vs_user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
+        return jsonify({"user_id": _vs_user["user_id"]})
     except jwt.ExpiredSignatureError:
         return jsonify({"message": "Token has expired"}), 401
     except jwt.InvalidTokenError:
@@ -1048,12 +1261,9 @@ def get_user_details():
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        update_session_activity(token)  # Add this line
-        user = User.query.get(data["user_id"])
-
+        data, user = validate_session(token)
         if not user:
-            return jsonify({"message": "User not found"}), 404
+            return jsonify({"message": "Invalid or revoked token"}), 401
 
         return jsonify(
             {
@@ -1080,8 +1290,9 @@ def upload_profile_picture():
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
 
         if "file" not in request.files:
             return jsonify({"message": "No file provided"}), 400
@@ -1187,8 +1398,9 @@ def get_security_data():
         update_session_activity(token)
 
         # Verify token
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
 
         if not user:
             return jsonify({"message": "User not found"}), 404
@@ -1256,8 +1468,9 @@ def toggle_legacy_signin():
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
         if not user:
             return jsonify({"message": "User not found"}), 404
 
@@ -1290,8 +1503,9 @@ def end_session():
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
         session_id = request.json.get("sessionId")
 
         session = Session.query.filter_by(id=session_id, user_id=user.id).first()
@@ -1342,27 +1556,14 @@ def oauth_authorize():
                 "error_description": "This app has been banned and cannot be used. If you are a user, do not continue using this app. If you are the app developer, please send an email to id@joshattic.us to appeal this ban."
             }), 403
         
-        # Validate redirect URI against registered URIs (comma-separated list)
-        try:
-            registered_uris = [uri.strip() for uri in oauth_app.redirect_uri.split(',')]
-            request_uri = urlparse(redirect_uri)
-            
-            valid_uri = False
-            for registered in registered_uris:
-                reg_parsed = urlparse(registered)
-                if (reg_parsed.scheme == request_uri.scheme and
-                    reg_parsed.netloc == request_uri.netloc and
-                    (not reg_parsed.path or request_uri.path.startswith(reg_parsed.path))):
-                    valid_uri = True
-                    break
-            
-            if not valid_uri:
-                return jsonify({
-                    "error": "invalid_redirect_uri",
-                    "error_description": f"The redirect URI must match one of the registered URIs. Got: {redirect_uri}"
-                }), 400
-        except ValueError:
-            return jsonify({"error": "invalid_redirect_uri", "error_description": "Malformed redirect URI"}), 400
+        # Validate redirect URI: must EXACTLY match a registered URI (RFC 6749 3.1.2).
+        # Prefix matching is unsafe (registered /auth would also accept /auth/evil),
+        # and the requested URI is deliberately not echoed back in errors.
+        if not redirect_uri_allowed(redirect_uri, oauth_app.redirect_uri.split(',')):
+            return jsonify({
+                "error": "invalid_redirect_uri",
+                "error_description": "The redirect URI must exactly match one of the registered URIs"
+            }), 400
 
         requested_scopes = scope.split()
         if not all(s in OAUTH_SCOPES for s in requested_scopes):
@@ -1374,13 +1575,8 @@ def oauth_authorize():
         user_agent = request.headers.get("User-Agent", "")
         if is_legacy_browser(user_agent, legacy_override):
             token = request.cookies.get("session_token") or request.headers.get("Authorization")
-            user = None
-            if token:
-                try:
-                    data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-                    user = User.query.get(data.get("user_id"))
-                except Exception:
-                    user = None
+            # validate_session also rejects revoked sessions
+            data, user = validate_session(token)
 
             if not user:
                 from urllib.parse import quote
@@ -1401,8 +1597,7 @@ def oauth_authorize():
         return jsonify({"error": "invalid_request", "error_description": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
         if not user:
             return jsonify({"error": "invalid_request", "error_description": "User not found"}), 404
 
@@ -1429,24 +1624,20 @@ def oauth_authorize():
         if not oauth_app:
             return jsonify({"error": "invalid_client"}), 400
         
-        # Validate redirect URI against registered URIs (comma-separated list)
-        try:
-            registered_uris = [uri.strip() for uri in oauth_app.redirect_uri.split(',')]
-            request_uri = urlparse(redirect_uri)
-            
-            valid_uri = False
-            for registered in registered_uris:
-                reg_parsed = urlparse(registered)
-                if (reg_parsed.scheme == request_uri.scheme and
-                    reg_parsed.netloc == request_uri.netloc and
-                    (not reg_parsed.path or request_uri.path.startswith(reg_parsed.path))):
-                    valid_uri = True
-                    break
-            
-            if not valid_uri:
-                return jsonify({"error": "invalid_redirect_uri"}), 400
-        except ValueError:
+        # Validate redirect URI: must EXACTLY match a registered URI (RFC 6749 3.1.2)
+        if not redirect_uri_allowed(redirect_uri, oauth_app.redirect_uri.split(',')):
             return jsonify({"error": "invalid_redirect_uri"}), 400
+
+        # PKCE (RFC 7636): capture the S256 challenge if the client sent one
+        params_source = request.json if request.is_json else request.form
+        code_challenge = params_source.get("code_challenge")
+        code_challenge_method = params_source.get("code_challenge_method", "S256")
+        if code_challenge:
+            if code_challenge_method != "S256":
+                return jsonify({"error": "invalid_request", "error_description": "Only S256 PKCE is supported"}), 400
+            if not (43 <= len(code_challenge) <= 128):
+                return jsonify({"error": "invalid_request", "error_description": "Invalid code_challenge length"}), 400
+
         requested_scopes = scope.split()
         if not all(s in OAUTH_SCOPES for s in requested_scopes):
             return jsonify({"error": "invalid_scope"}), 400
@@ -1459,6 +1650,8 @@ def oauth_authorize():
             redirect_uri=redirect_uri,
             scopes=scope,
             state=state,
+            code_challenge=code_challenge,
+            code_challenge_method="S256" if code_challenge else None,
             expires_at=expires_at
         )
         db.session.add(oauth_code)
@@ -1484,11 +1677,10 @@ def check_authorization():
     if not token:
         return jsonify({"error": "missing_token"}), 401
         
-    try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user_id = data["user_id"]
-    except:
+    data, _ca_user = validate_session(token)
+    if not _ca_user:
         return jsonify({"error": "invalid_token"}), 401
+    user_id = _ca_user["user_id"]
 
     client_id = request.args.get("client_id")
     requested_scopes = request.args.get("scope", "").split()
@@ -1546,9 +1738,8 @@ def oauth_approve():
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        # Verify user token
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        # Verify user token (also rejects revoked sessions)
+        data, user = validate_session(token)
         
         if not user:
             return jsonify({"message": "User not found"}), 404
@@ -1566,27 +1757,12 @@ def oauth_approve():
         if not redirect_uri:
             return jsonify({"error": "invalid_request", "details": "Missing redirect_uri"}), 400
         
-        # Validate redirect URI against registered URIs (comma-separated list)
-        try:
-            registered_uris = [uri.strip() for uri in oauth_app.redirect_uri.split(',')]
-            request_uri = urlparse(redirect_uri)
-            
-            valid_uri = False
-            for registered in registered_uris:
-                reg_parsed = urlparse(registered)
-                if (reg_parsed.scheme == request_uri.scheme and
-                    reg_parsed.netloc == request_uri.netloc and
-                    (not reg_parsed.path or request_uri.path.startswith(reg_parsed.path))):
-                    valid_uri = True
-                    break
-            
-            if not valid_uri:
-                return jsonify({
-                    "error": "invalid_redirect_uri",
-                    "details": "The redirect URI must match one of the registered URIs"
-                }), 400
-        except ValueError:
-            return jsonify({"error": "invalid_redirect_uri", "details": "Malformed redirect URI"}), 400
+        # Validate redirect URI: must EXACTLY match a registered URI (RFC 6749 3.1.2)
+        if not redirect_uri_allowed(redirect_uri, oauth_app.redirect_uri.split(',')):
+            return jsonify({
+                "error": "invalid_redirect_uri",
+                "details": "The redirect URI must exactly match one of the registered URIs"
+            }), 400
 
         # Validate scopes
         requested_scopes = scope.split()
@@ -1635,37 +1811,11 @@ def oauth_approve():
 
 @app.route("/oauth/token", methods=["POST"])
 def oauth_token():
-    # Start with empty client credentials
-    client_id = None
-    client_secret = None
-
-    # First, try to get credentials from HTTP Basic Auth header (the secure, preferred method)
-    auth_header = request.headers.get("Authorization")
-    if auth_header and auth_header.startswith("Basic "):
-        try:
-            # The header is "Basic BASE64_STRING", so we split and take the second part
-            encoded_creds = auth_header.split(" ", 1)[1]
-            # Decode from base64
-            decoded_creds = base64.b64decode(encoded_creds).decode("utf-8")
-            # Split "client_id:client_secret" into two parts
-            client_id, client_secret = decoded_creds.split(":", 1)
-        except (ValueError, TypeError):
-            return jsonify({"error": "invalid_request", "error_description": "Malformed Authorization header"}), 400
-
-    # If they were not in the header, fall back to checking the request body
-    if not client_id:
-        client_id = request.form.get("client_id")
-        client_secret = request.form.get("client_secret")
-
-    # Now, validate the credentials we found
-    if not client_id:
-        return jsonify({"error": "invalid_request", "error_description": "Client credentials not provided"}), 400
-
-    oauth_app = OAuthApp.query.filter_by(client_id=client_id, client_secret=client_secret).first()
+    # Authenticate via HTTP Basic Auth (preferred) or form body
+    oauth_app = authenticate_client()
     if not oauth_app:
         return jsonify({"error": "invalid_client"}), 401
 
-    # --- The rest of your function logic remains the same ---
     grant_type = request.form.get("grant_type")
     code = request.form.get("code")
     redirect_uri = request.form.get("redirect_uri")
@@ -1674,26 +1824,41 @@ def oauth_token():
         return jsonify({"message": "Unsupported grant_type"}), 400
 
     oauth_code = OAuthCode.query.filter_by(code=code, app_id=oauth_app.id).first()
-    if not oauth_code or oauth_code.used:
-        return jsonify({"message": "Invalid or used authorization code"}), 400
+    if not oauth_code:
+        return jsonify({"message": "Invalid authorization code"}), 400
     # Ensure expires_at is timezone-aware before comparison
     expires_at = oauth_code.expires_at
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
     if expires_at < datetime.now(timezone.utc):
         return jsonify({"message": "Expired authorization code"}), 400
-        
-    # Split the stored URIs into a list and check if the provided one is valid
-    valid_redirect_uris = oauth_app.redirect_uri.split(',')
-    if redirect_uri not in valid_redirect_uris:
+
+    # Redirect URI must match both a registered URI and the one used at authorize time
+    if redirect_uri not in [u.strip() for u in oauth_app.redirect_uri.split(',')]:
         return jsonify({"message": "Invalid redirect_uri"}), 400
 
     if oauth_code.redirect_uri != redirect_uri:
         return jsonify({"message": "Redirect URI mismatch"}), 400
 
-    oauth_code.used = True
-    db.session.commit()
+    # PKCE verification (RFC 7636): required when a challenge was stored at
+    # authorize time. Protects against authorization-code interception.
+    if oauth_code.code_challenge:
+        code_verifier = request.form.get("code_verifier", "")
+        if not (43 <= len(code_verifier) <= 128):
+            return jsonify({"error": "invalid_request", "error_description": "PKCE code_verifier is required"}), 400
+        digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+        computed_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("utf-8")
+        if computed_challenge != oauth_code.code_challenge:
+            return jsonify({"error": "invalid_grant", "error_description": "PKCE verification failed"}), 400
 
+    # Atomically claim the code so concurrent requests cannot replay it
+    claimed = OAuthCode.query.filter_by(id=oauth_code.id, used=False).update({"used": True})
+    db.session.commit()
+    if claimed == 0:
+        return jsonify({"message": "Authorization code already used"}), 400
+
+    now_utc = datetime.now(timezone.utc)
+    token_expires_at = now_utc + timedelta(hours=1)  # matches advertised expires_in: 3600
     access_token = secrets.token_urlsafe(48)
     auth = OAuthAuthorization.query.filter_by(user_id=oauth_code.user_id, app_id=oauth_app.id).first()
     if not auth:
@@ -1702,14 +1867,16 @@ def oauth_token():
             app_id=oauth_app.id,
             scopes=oauth_code.scopes,
             access_token=access_token,
-            usage_count=1
+            usage_count=1,
+            expires_at=token_expires_at
         )
         db.session.add(auth)
     else:
         auth.scopes = oauth_code.scopes
         auth.access_token = access_token
         auth.usage_count = (auth.usage_count or 0) + 1
-        auth.last_used = datetime.now(timezone.utc)
+        auth.last_used = now_utc
+        auth.expires_at = token_expires_at
     db.session.commit()
 
     response_data = {
@@ -1757,13 +1924,19 @@ def oauth_token():
 
 @app.route("/oauth/token/revoke", methods=["POST"])
 def oauth_revoke():
+    # RFC 7009: revocation requires client authentication, and clients may only
+    # revoke their own tokens
+    client = authenticate_client()
+    if not client:
+        return jsonify({"error": "invalid_client"}), 401
+
     token = request.form.get("token")
     token_type_hint = request.form.get("token_type_hint", "access_token")
     
     if not token:
         return jsonify({"error": "invalid_request"}), 400
     
-    auth = OAuthAuthorization.query.filter_by(access_token=token).first()
+    auth = OAuthAuthorization.query.filter_by(access_token=token, app_id=client.id).first()
     if auth:
         db.session.delete(auth)
         db.session.commit()
@@ -1773,6 +1946,12 @@ def oauth_revoke():
 
 @app.route("/oauth/token/introspect", methods=["POST"])
 def oauth_introspect():
+    # RFC 7662: introspection requires client authentication; clients may only
+    # introspect tokens that were issued to them
+    client = authenticate_client()
+    if not client:
+        return jsonify({"active": False}), 401
+
     token = request.form.get("token")
     
     if not token:
@@ -1780,19 +1959,19 @@ def oauth_introspect():
     
     auth = OAuthAuthorization.query.filter_by(access_token=token).first()
     
-    if not auth:
+    if not auth or auth.app_id != client.id or oauth_access_token_expired(auth):
         return jsonify({"active": False}), 200
     
     user = User.query.get(auth.user_id)
-    app = OAuthApp.query.get(auth.app_id)
+    token_app = OAuthApp.query.get(auth.app_id)
     
-    if not user or not app:
+    if not user or not token_app:
         return jsonify({"active": False}), 200
     
     return jsonify({
         "active": True,
         "scope": auth.scopes,
-        "client_id": app.client_id,
+        "client_id": token_app.client_id,
         "username": user.email,
         "token_type": "Bearer",
         "sub": str(user.id)
@@ -1806,6 +1985,12 @@ def oauth_userinfo():
     access_token = auth_header.split(" ")[1]
     auth = OAuthAuthorization.query.filter_by(access_token=access_token).first()
     if not auth:
+        return jsonify({"error": "invalid_token"}), 401
+
+    # Enforce the advertised 1-hour access token lifetime
+    if oauth_access_token_expired(auth):
+        db.session.delete(auth)
+        db.session.commit()
         return jsonify({"error": "invalid_token"}), 401
     
     auth.last_used = datetime.now(timezone.utc)
@@ -1838,8 +2023,9 @@ def get_authorized_apps():
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
 
         if not user:
             return jsonify({"message": "User not found"}), 404
@@ -1884,8 +2070,9 @@ def revoke_app():
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
         auth_id = request.json.get("app_id")  # This is actually the authorization ID
 
         if not user:
@@ -1920,9 +2107,10 @@ def get_developer_apps():
         return jsonify({"message": "Authorization token is missing"}), 401
 
     try:
-        payload = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
+        payload, _dev_user = validate_session(token)
+        if not _dev_user:
+            return jsonify({"message": "Invalid or expired token"}), 401
         user_id = payload["user_id"]
-        update_session_activity(token)
         
         try:
             # Try to filter by user_id (works if migration has been applied)
@@ -1940,7 +2128,7 @@ def get_developer_apps():
                     apps = OAuthApp.query.all()
             else:
                 # Some other error occurred
-                return jsonify({"message": f"Error retrieving apps: {str(e)}"}), 500
+                return jsonify({"message": "Error retrieving applications"}), 500
 
         return jsonify({
             "apps": [{
@@ -1955,7 +2143,8 @@ def get_developer_apps():
         })
 
     except Exception as e:
-        return jsonify({"message": f"Error: {str(e)}"}), 500
+        print(f"Error listing developer apps: {str(e)}")
+        return jsonify({"message": "Internal server error"}), 500
 
 
 @app.route("/account/developer/apps", methods=["POST"])
@@ -1965,9 +2154,10 @@ def create_developer_app():
         return jsonify({"message": "Authorization token is missing"}), 401
 
     try:
-        payload = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
+        payload, _dev_user = validate_session(token)
+        if not _dev_user:
+            return jsonify({"message": "Invalid or expired token"}), 401
         user_id = payload["user_id"]
-        update_session_activity(token)
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
         return jsonify({"message": "Invalid or expired token"}), 401
 
@@ -2016,9 +2206,9 @@ def create_developer_app():
                 db.session.add(new_app)
                 db.session.commit()
             except Exception as e2:
-                return jsonify({"message": f"Error creating application after migration attempt: {str(e2)}"}), 500
+                return jsonify({"message": "Error creating application"}), 500
         else:
-            return jsonify({"message": f"Error creating application: {str(e)}"}), 500
+            return jsonify({"message": "Error creating application"}), 500
 
     return jsonify({
         "message": "Application created successfully",
@@ -2041,9 +2231,10 @@ def update_developer_app(app_id):
         return jsonify({"message": "Authorization token is missing"}), 401
 
     try:
-        payload = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
+        payload, _dev_user = validate_session(token)
+        if not _dev_user:
+            return jsonify({"message": "Invalid or expired token"}), 401
         user_id = payload["user_id"]
-        update_session_activity(token)
         
         try:
             # Try to filter by user_id (works if migration has been applied)
@@ -2095,9 +2286,10 @@ def regenerate_client_secret(app_id):
         return jsonify({"message": "Authorization token is missing"}), 401
 
     try:
-        payload = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
+        payload, _dev_user = validate_session(token)
+        if not _dev_user:
+            return jsonify({"message": "Invalid or expired token"}), 401
         user_id = payload["user_id"]
-        update_session_activity(token)
         
         try:
             # Try to filter by user_id (works if migration has been applied)
@@ -2136,9 +2328,10 @@ def delete_developer_app(app_id):
         return jsonify({"message": "Authorization token is missing"}), 401
 
     try:
-        payload = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
+        payload, _dev_user = validate_session(token)
+        if not _dev_user:
+            return jsonify({"message": "Invalid or expired token"}), 401
         user_id = payload["user_id"]
-        update_session_activity(token)
         
         try:
             # Try to filter by user_id (works if migration has been applied)
@@ -2178,7 +2371,9 @@ def check_password():
         return jsonify({'message': 'Token is missing'}), 401
 
     try:
-        data = jwt.decode(token, app.config['SECRET_KEY'], algorithms=['HS256'])
+        data, _pw_user = validate_session(token)
+        if not _pw_user:
+            return jsonify({'message': 'Invalid or revoked token'}), 401
         password = request.json.get('password')
         
         if not password:
@@ -2203,8 +2398,9 @@ def change_password():
         return jsonify({'message': 'Token is missing'}), 401
 
     try:
-        data = jwt.decode(token, app.config['SECRET_KEY'], algorithms=['HS256'])
-        user = User.query.get(data['user_id'])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({'message': 'User not found'}), 404
         
         old_password = request.json.get('old_password')
         new_password = request.json.get('new_password')
@@ -2258,8 +2454,9 @@ def update_profile():
         return jsonify({'message': 'Token is missing'}), 401
 
     try:
-        data = jwt.decode(token, app.config['SECRET_KEY'], algorithms=['HS256'])
-        user = User.query.get(data['user_id'])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({'message': 'User not found'}), 404
         
         if not user:
             return jsonify({'message': 'User not found'}), 404
@@ -2304,8 +2501,17 @@ def legacy_login():
     password = request.form.get("password")
     next_url = request.form.get("next") or ""
 
+    # Brute-force protection (same limits as the modern login endpoint)
+    ip = client_ip()
+    email_rl_key = f"login:email:{(email or '').lower().strip()}"
+    ip_rl_key = f"login:ip:{ip}"
+    if rate_limit_check(email_rl_key, 5, 300) or rate_limit_check(ip_rl_key, 30, 900):
+        return render_legacy_index_page(error="Too many login attempts. Please try again later.", next_url=next_url, email=email), 429
+
     user = User.query.filter_by(email=email).first()
     if not user or not user.check_password(password):
+        rate_limit_hit(email_rl_key)
+        rate_limit_hit(ip_rl_key)
         return render_legacy_index_page(error="Invalid email or password", next_url=next_url, email=email), 401
 
     if not getattr(user, 'allow_legacy_signin', True):
@@ -2339,9 +2545,12 @@ def legacy_login():
     db.session.add(login_record)
     db.session.commit()
 
+    # Open-redirect protection: only allow relative same-origin paths
+    if not is_safe_redirect_path(next_url):
+        next_url = ""
     redirect_target = next_url if next_url else "/dashboard"
     resp = redirect(redirect_target)
-    resp.set_cookie("session_token", token, httponly=True, max_age=86400 * 30, samesite="Lax")
+    resp.set_cookie("session_token", token, httponly=True, max_age=86400 * 30, samesite="Lax", secure=True)
     return resp
 
 
@@ -2392,8 +2601,9 @@ def admin_list_all_apps():
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
         
         if not user or not user.is_admin:
             return jsonify({"message": "Unauthorized - Admin access required"}), 403
@@ -2449,8 +2659,9 @@ def admin_verify_app(app_id):
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
         
         if not user or not user.is_admin:
             return jsonify({"message": "Unauthorized - Admin access required"}), 403
@@ -2482,8 +2693,9 @@ def admin_unverify_app(app_id):
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
         
         if not user or not user.is_admin:
             return jsonify({"message": "Unauthorized - Admin access required"}), 403
@@ -2519,8 +2731,9 @@ def admin_ban_app(app_id):
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
         
         if not user or not user.is_admin:
             return jsonify({"message": "Unauthorized - Admin access required"}), 403
@@ -2562,8 +2775,9 @@ def admin_unban_app(app_id):
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
         
         if not user or not user.is_admin:
             return jsonify({"message": "Unauthorized - Admin access required"}), 403
@@ -2593,8 +2807,9 @@ def admin_edit_app(app_id):
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
         
         if not user or not user.is_admin:
             return jsonify({"message": "Unauthorized - Admin access required"}), 403
@@ -2629,8 +2844,9 @@ def admin_send_legal_updates():
         return jsonify({"message": "Token is missing"}), 401
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
         
         if not user or not user.is_admin:
             return jsonify({"message": "Unauthorized - Admin access required"}), 403
@@ -2669,8 +2885,9 @@ def check_is_admin():
         return jsonify({"is_admin": False}), 200
 
     try:
-        data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
-        user = User.query.get(data["user_id"])
+        data, user = validate_session(token)
+        if not user:
+            return jsonify({"message": "Invalid or revoked token"}), 401
         
         return jsonify({"is_admin": user.is_admin if user else False}), 200
     except:
