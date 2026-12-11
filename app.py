@@ -301,6 +301,7 @@ class OAuthApp(db.Model):
     id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
     name = db.Column(db.String(100), nullable=False)
+    short_name = db.Column(db.String(30))
     client_id = db.Column(db.String(32), unique=True, nullable=False)
     client_secret = db.Column(db.String(64), nullable=False)
     redirect_uri = db.Column(db.String(500), nullable=False)
@@ -2326,6 +2327,7 @@ def get_developer_apps():
             "apps": [{
                 "id": app.id,
                 "name": app.name,
+                "short_name": app.short_name,
                 "client_id": app.client_id,
                 "redirect_uri": app.redirect_uri,
                 "website": app.website,
@@ -2358,6 +2360,7 @@ def create_developer_app():
 
     data = request.get_json()
     name = data.get("name")
+    short_name = (data.get("short_name") or "").strip()[:30] or None
     redirect_uris = data.get("redirect_uris")
     website = data.get("website")
     signin_url = (data.get("signin_url") or "").strip() or None
@@ -2382,6 +2385,7 @@ def create_developer_app():
         new_app = OAuthApp(
             user_id=user_id,
             name=name,
+            short_name=short_name,
             client_id=secrets.token_hex(16),
             client_secret=secrets.token_hex(32),
             redirect_uri=",".join(redirect_uris),
@@ -2457,6 +2461,7 @@ def update_developer_app(app_id):
 
     data = request.get_json()
     name = data.get("name")
+    short_name = (data.get("short_name") or "").strip()[:30] or None
     redirect_uris = data.get("redirect_uris")
     website = data.get("website")
     signin_url = (data.get("signin_url") or "").strip() or None
@@ -2478,6 +2483,7 @@ def update_developer_app(app_id):
             return jsonify({"message": f"Invalid redirect URI: {uri}"}), 400
 
     app_to_update.name = name
+    app_to_update.short_name = short_name
     app_to_update.redirect_uri = ",".join(redirect_uris)
     app_to_update.website = website
     app_to_update.signin_url = signin_url
@@ -2551,6 +2557,7 @@ def _serialize_launcher_app(oauth_app, auth=None):
     return {
         "id": oauth_app.id,
         "name": oauth_app.name,
+        "short_name": oauth_app.short_name,
         "icon": f"/static/uploads/{oauth_app.icon}",
         "url": oauth_app.signin_url or oauth_app.website,
         "website": oauth_app.website,
@@ -3301,6 +3308,7 @@ def add_app_launcher_columns():
             ddl_map = {
                 "icon": "ALTER TABLE oauth_app ADD COLUMN icon VARCHAR(255)",
                 "signin_url": "ALTER TABLE oauth_app ADD COLUMN signin_url VARCHAR(500)",
+                "short_name": "ALTER TABLE oauth_app ADD COLUMN short_name VARCHAR(30)",
                 "featured": "ALTER TABLE oauth_app ADD COLUMN featured BOOLEAN NOT NULL DEFAULT FALSE",
             }
             for col_name, ddl in ddl_map.items():

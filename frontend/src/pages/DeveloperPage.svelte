@@ -16,6 +16,7 @@
   let formOpen = $state(false);
   let editingAppId = $state<string | null>(null);
   let appName = $state('');
+  let appShortName = $state('');
   let appWebsite = $state('');
   let appSigninUrl = $state('');
   let redirectUrisText = $state('');
@@ -52,6 +53,7 @@
   function openCreate() {
     editingAppId = null;
     appName = '';
+    appShortName = '';
     appWebsite = '';
     appSigninUrl = '';
     redirectUrisText = '';
@@ -62,6 +64,7 @@
   function openEdit(app: any) {
     editingAppId = app.id;
     appName = app.name || '';
+    appShortName = app.short_name || '';
     appWebsite = app.website || '';
     appSigninUrl = app.signin_url || '';
     redirectUrisText = (app.redirect_uri || '').split(',').join('\n');
@@ -111,6 +114,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: appName.trim(),
+          short_name: appShortName.trim(),
           redirect_uris: uris,
           website: appWebsite.trim(),
           signin_url: appSigninUrl.trim()
@@ -254,6 +258,7 @@
 >
   <form onsubmit={saveApp} class="stack-form">
     <TextField id="appName" label="Application Name" bind:value={appName} required />
+    <TextField id="appShortName" label="Short Name (for Apps Launcher, optional)" bind:value={appShortName} maxlength={30} />
     <TextField id="appWebsite" label="Website URL (must match a redirect domain for launcher)" bind:value={appWebsite} />
     <TextField id="appSigninUrl" label="Sign-in URL (e.g. https://example.com/auth/joshatticus)" bind:value={appSigninUrl} />
     <div class="textarea-group">

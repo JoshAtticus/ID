@@ -296,7 +296,7 @@
                     <span class="material-symbols-rounded" style="font-size: 14px;">keep</span>
                   </button>
                   <img src={app.icon} alt={app.name} class="app-icon" />
-                  <span class="app-label">{app.name}</span>
+                  <span class="app-label" title={app.name}>{app.short_name || app.name}</span>
                   <div class="reorder-btns">
                     <button disabled={i === 0} onclick={() => moveApp(app.id, -1)} aria-label="Move left">
                       <span class="material-symbols-rounded" style="font-size: 14px;">chevron_left</span>
@@ -316,7 +316,7 @@
                     <span class="pin-dot" title="Pinned"></span>
                   {/if}
                   <img src={app.icon} alt={app.name} class="app-icon" />
-                  <span class="app-label">{app.name}</span>
+                  <span class="app-label" title={app.name}>{app.short_name || app.name}</span>
                 </a>
               {/if}
             {/each}
@@ -332,7 +332,7 @@
             {#each featuredApps as app}
               <a class="app-tile" href={app.url} rel="noopener noreferrer">
                 <img src={app.icon} alt={app.name} class="app-icon" />
-                <span class="app-label">{app.name}</span>
+                <span class="app-label" title={app.name}>{app.short_name || app.name}</span>
               </a>
             {/each}
           </div>
