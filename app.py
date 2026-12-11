@@ -1211,13 +1211,22 @@ def login():
         db.session.add(login_record)
 
         db.session.commit()
-        return jsonify({
+        resp = jsonify({
             "token": token,
             "user": {
                 "full_name": user.full_name,
                 "email": user.email
             }
         })
+        resp.set_cookie(
+            "session_token",
+            token,
+            httponly=True,
+            max_age=int(expiration_delta.total_seconds()),
+            samesite="None",
+            secure=True,
+        )
+        return resp
 
     # Record failed login for brute-force protection
     rate_limit_hit(email_rl_key)
@@ -1667,7 +1676,7 @@ def logout():
             db.session.rollback()
 
     resp = jsonify({"message": "Logged out successfully"})
-    resp.delete_cookie("session_token")
+    resp.delete_cookie("session_token", samesite="None", secure=True)
     return resp
 
 
@@ -2571,7 +2580,13 @@ def _serialize_launcher_app(oauth_app, auth=None, base_url=""):
 
 
 def _add_cors_headers(resp):
-    resp.headers["Access-Control-Allow-Origin"] = "*"
+    origin = request.headers.get("Origin")
+    if origin:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Access-Control-Allow-Credentials"] = "true"
+        resp.headers["Vary"] = "Origin"
+    else:
+        resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
     resp.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
     return resp
@@ -2583,7 +2598,7 @@ def get_launcher_apps():
     if request.method == "OPTIONS":
         return _add_cors_headers(app.make_response(("", 204)))
 
-    raw_token = request.headers.get("Authorization")
+    raw_token = request.headers.get("Authorization") or request.cookies.get("session_token")
     if not raw_token:
         return _add_cors_headers(jsonify({"message": "Token is missing"})), 401
 
@@ -2885,7 +2900,7 @@ def legacy_login():
     db.session.commit()
 
     resp = redirect(safe_next_path(next_url))
-    resp.set_cookie("session_token", token, httponly=True, max_age=86400 * 30, samesite="Lax")
+    resp.set_cookie("session_token", token, httponly=True, max_age=86400 * 30, samesite="None", secure=True)
     return resp
 
 
