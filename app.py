@@ -2553,12 +2553,13 @@ def _app_eligible_for_launcher(oauth_app):
         return False
 
 
-def _serialize_launcher_app(oauth_app, auth=None):
+def _serialize_launcher_app(oauth_app, auth=None, base_url=""):
+    icon_path = f"/static/uploads/{oauth_app.icon}"
     return {
         "id": oauth_app.id,
         "name": oauth_app.name,
         "short_name": oauth_app.short_name,
-        "icon": f"/static/uploads/{oauth_app.icon}",
+        "icon": f"{base_url}{icon_path}" if base_url else icon_path,
         "url": oauth_app.signin_url or oauth_app.website,
         "website": oauth_app.website,
         "signin_url": oauth_app.signin_url,
@@ -2569,34 +2570,56 @@ def _serialize_launcher_app(oauth_app, auth=None):
     }
 
 
-@app.route("/account/launcher-apps", methods=["GET"])
-def get_launcher_apps():
-    token = request.headers.get("Authorization")
-    if not token:
-        return jsonify({"message": "Token is missing"}), 401
-    try:
-        data = decode_session_token(token)
-        user_id = data["user_id"]
-    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
-        return jsonify({"message": "Invalid token"}), 401
+def _add_cors_headers(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+    return resp
 
+
+@app.route("/account/launcher-apps", methods=["GET", "OPTIONS"])
+@app.route("/oauth/launcher-apps", methods=["GET", "OPTIONS"])
+def get_launcher_apps():
+    if request.method == "OPTIONS":
+        return _add_cors_headers(app.make_response(("", 204)))
+
+    raw_token = request.headers.get("Authorization")
+    if not raw_token:
+        return _add_cors_headers(jsonify({"message": "Token is missing"})), 401
+
+    user_id = None
+    token = raw_token[7:].strip() if raw_token.startswith("Bearer ") else raw_token.strip()
+
+    # 1. Try OAuth access token (for external apps)
+    oauth_auth = OAuthAuthorization.query.filter_by(access_token=token).first()
+    if oauth_auth and not oauth_auth.is_access_token_expired():
+        user_id = oauth_auth.user_id
+    else:
+        # 2. Fall back to JoshAtticusID session JWT
+        try:
+            data = decode_session_token(token)
+            user_id = data["user_id"]
+        except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
+            return _add_cors_headers(jsonify({"message": "Invalid token"})), 401
+
+    base_url = request.url_root.rstrip("/") if request.url_root else "https://id.joshattic.us"
     auths = OAuthAuthorization.query.filter_by(user_id=user_id).all()
     linked = []
     linked_ids = set()
     for auth in auths:
         oauth_app = OAuthApp.query.get(auth.app_id)
         if _app_eligible_for_launcher(oauth_app) and oauth_app.id not in linked_ids:
-            linked.append(_serialize_launcher_app(oauth_app, auth))
+            linked.append(_serialize_launcher_app(oauth_app, auth, base_url=base_url))
             linked_ids.add(oauth_app.id)
 
     featured_apps = OAuthApp.query.filter_by(featured=True, verified=True, banned=False).all()
     featured = [
-        _serialize_launcher_app(a)
+        _serialize_launcher_app(a, base_url=base_url)
         for a in featured_apps
         if _app_eligible_for_launcher(a) and a.id not in linked_ids
     ]
 
-    return jsonify({"linked": linked, "featured": featured})
+    return _add_cors_headers(jsonify({"linked": linked, "featured": featured}))
 
 
 @app.route("/account/developer/apps/<app_id>/regenerate-secret", methods=["POST"])
