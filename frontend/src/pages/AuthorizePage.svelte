@@ -125,12 +125,12 @@
 <div class="auth-shell">
   {#if status === 'redirecting'}
     <div class="auth-card">
-      <h2>Redirecting...</h2>
-      <p class="subtitle">You are being redirected back to the application.</p>
+      <h2>Sign in</h2>
+      <p class="subtitle">Finishing up sign-in...</p>
     </div>
   {:else if status === 'error'}
     <div class="auth-card">
-      <h2>Unable to sign in</h2>
+      <h2>Couldn't sign in</h2>
       <p class="subtitle">{errorMessage}</p>
       <div class="actions-row">
         <Button variant="tonal" onclick={() => window.history.back()}>Go back</Button>

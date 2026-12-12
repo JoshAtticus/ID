@@ -295,7 +295,7 @@
                     if (authStatus.authorized && !authStatus.requires_consent) {
                         // Auto-authorize
                         const container = document.querySelector('.login-container');
-                        container.innerHTML = '<h2>Redirecting...</h2><p>You are being redirected back to the application.</p>';
+                        container.innerHTML = '<h2>Sign-in Complete</h2><p>Sending you back now...</p>';
                         container.style.display = 'block';
                         authorize();
                         return;
