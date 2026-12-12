@@ -127,7 +127,7 @@
     error = '';
     loading = true;
     try {
-      const res = await fetch('/account/signup', {
+      const res = await fetch('/account/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -388,7 +388,7 @@
     padding: 14px 16px;
     background: var(--md-sys-color-surface-container-high);
     border-radius: var(--md-sys-shape-corner-medium);
-    border-left: 4px solid var(--md-sys-color-primary);
+    border: 1px solid rgba(196, 198, 208, 0.1);
   }
 
   .review-label {
