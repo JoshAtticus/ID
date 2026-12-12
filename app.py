@@ -2619,8 +2619,20 @@ def get_launcher_apps():
 
     base_url = request.url_root.rstrip("/") if request.url_root else "https://id.joshattic.us"
     auths = OAuthAuthorization.query.filter_by(user_id=user_id).all()
-    linked = []
-    linked_ids = set()
+    linked = [{
+        "id": "joshatticus-id",
+        "name": "JoshAtticusID",
+        "short_name": "ID",
+        "icon": f"{base_url}/static/joshatticusid.png",
+        "url": f"{base_url}/dashboard",
+        "website": base_url,
+        "signin_url": f"{base_url}/dashboard",
+        "verified": True,
+        "featured": False,
+        "last_used": None,
+        "created_at": None,
+    }]
+    linked_ids = {"joshatticus-id"}
     for auth in auths:
         oauth_app = OAuthApp.query.get(auth.app_id)
         if _app_eligible_for_launcher(oauth_app) and oauth_app.id not in linked_ids:
