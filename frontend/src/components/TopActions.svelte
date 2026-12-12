@@ -267,6 +267,7 @@
     {#if appsOpen}
       <div class="popup apps-popup" transition:sheetOrPopover>
         <div class="sheet-handle"></div>
+        <div class="apps-scroll">
         {#if sortedLinked.length > 0}
           <div class="launcher-header">
             <span class="popup-section-label">Your apps</span>
@@ -401,6 +402,7 @@
             <p>No verified apps available yet.</p>
           </div>
         {/if}
+        </div>
       </div>
     {/if}
   </div>
@@ -558,7 +560,14 @@
   .apps-popup {
     width: 332px;
     max-height: 480px;
+    overflow: hidden;
+    padding: 0;
+  }
+
+  .apps-scroll {
+    max-height: 480px;
     overflow-y: auto;
+    overflow-x: hidden;
     padding: 16px;
   }
 
@@ -615,12 +624,14 @@
 
   .apps-grid {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 6px;
   }
 
   .app-tile {
     position: relative;
+    min-width: 0;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     align-items: center;

@@ -139,15 +139,16 @@ a:hover {
   75% { transform: translateX(5px); }
 }
 
-/* Scrollbar */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(196, 198, 208, 0.22) transparent;
-}
-
+/* Scrollbar (arrowless WebKit styling — avoid scrollbar-width: thin which restores arrows on Windows Chromium) */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
+}
+
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 ::-webkit-scrollbar-track {
@@ -155,10 +156,10 @@ a:hover {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(196, 198, 208, 0.22);
+  background: rgba(196, 198, 208, 0.24);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(196, 198, 208, 0.38);
+  background: rgba(196, 198, 208, 0.4);
 }
