@@ -1,0 +1,6 @@
+{
+    "devin.defaultModel": "gemini-4-neon-high",
+    "devin.defaultThoughtLevel": "low",
+    "devin.defaultSpeed": "",
+    "devin.implicitContext.enabled": false
+}
