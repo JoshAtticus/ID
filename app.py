@@ -436,24 +436,6 @@ def register_code_failure(record, max_attempts=5):
     return False
 
 
-def redirect_uri_allowed(redirect_uri, registered_uris):
-    """Exact-match a redirect URI against the registered list (RFC 6749 3.1.2).
-
-    Prefix/path matching is intentionally NOT used: it would allow sibling
-    paths like /auth/evil to pass validation on a registered /auth URI."""
-    if not redirect_uri:
-        return False
-    try:
-        parsed = urlparse(redirect_uri)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            return False
-        if parsed.fragment:  # fragments are forbidden in redirect URIs
-            return False
-    except ValueError:
-        return False
-    return redirect_uri in [u.strip() for u in registered_uris]
-
-
 def authenticate_client():
     """Authenticate an OAuth client via HTTP Basic auth or form body.
 
@@ -578,23 +560,6 @@ def get_oauth_app(**filters):
     if oauth_app.banned:
         return None, (jsonify({"error": "access_denied", "error_description": BANNED_APP_ERROR_DESCRIPTION}), 403)
     return oauth_app, None
-
-def is_registered_redirect_uri(oauth_app, redirect_uri):
-    if not oauth_app or not redirect_uri or not oauth_app.redirect_uri:
-        return False
-    try:
-        request_uri = urlparse(redirect_uri)
-        if request_uri.scheme not in ("http", "https") or not request_uri.netloc:
-            return False
-        for registered in (uri.strip() for uri in oauth_app.redirect_uri.split(',')):
-            reg_parsed = urlparse(registered)
-            if (reg_parsed.scheme == request_uri.scheme and
-                reg_parsed.netloc == request_uri.netloc and
-                (not reg_parsed.path or request_uri.path.startswith(reg_parsed.path))):
-                return True
-    except ValueError:
-        return False
-    return False
 
 def oauth_authorize_csrf_token(session_token, client_id, redirect_uri, scope, state):
     """CSRF token for the cookie-authenticated legacy consent form, bound to the session and request."""
@@ -731,6 +696,33 @@ def safe_next_path(url, default="/dashboard"):
     if parsed.scheme or parsed.netloc:
         return default
     return url
+
+def is_registered_redirect_uri(oauth_app, redirect_uri):
+    if not isinstance(redirect_uri, str) or not redirect_uri or not oauth_app or not oauth_app.redirect_uri:
+        return False
+    try:
+        parsed = urlparse(redirect_uri)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.fragment:
+        return False
+    raw_uris = oauth_app.redirect_uri.split(',')
+    return redirect_uri in raw_uris or redirect_uri in [uri.strip() for uri in raw_uris]
+
+def validate_redirect_uri_for_registration(uri):
+    if not isinstance(uri, str) or not uri or ',' in uri or '\\' in uri:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in uri):
+        return False
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return False
+    if not parsed.netloc or not parsed.hostname or parsed.fragment or '@' in parsed.netloc:
+        return False
+    if parsed.scheme == "https":
+        return True
+    return parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
 
 def send_verification_email(email, code):
     try:
@@ -1707,7 +1699,7 @@ def oauth_authorize():
         # Validate redirect URI: must EXACTLY match a registered URI (RFC 6749 3.1.2).
         # Prefix matching is unsafe (registered /auth would also accept /auth/evil),
         # and the requested URI is deliberately not echoed back in errors.
-        if not redirect_uri_allowed(redirect_uri, oauth_app.redirect_uri.split(',')):
+        if not is_registered_redirect_uri(oauth_app, redirect_uri):
             return jsonify({
                 "error": "invalid_redirect_uri",
                 "error_description": "The redirect URI must exactly match one of the registered URIs"
@@ -1790,7 +1782,7 @@ def oauth_authorize():
                 return jsonify({"error": "invalid_request", "error_description": "Invalid or missing CSRF token"}), 403
         
         # Validate redirect URI: must EXACTLY match a registered URI (RFC 6749 3.1.2)
-        if not redirect_uri_allowed(redirect_uri, oauth_app.redirect_uri.split(',')):
+        if not is_registered_redirect_uri(oauth_app, redirect_uri):
             return jsonify({"error": "invalid_redirect_uri"}), 400
 
         # PKCE (RFC 7636): capture the S256 challenge if the client sent one
@@ -1931,7 +1923,7 @@ def oauth_approve():
             return jsonify({"error": "invalid_request", "details": "Missing redirect_uri"}), 400
         
         # Validate redirect URI: must EXACTLY match a registered URI (RFC 6749 3.1.2)
-        if not redirect_uri_allowed(redirect_uri, oauth_app.redirect_uri.split(',')):
+        if not is_registered_redirect_uri(oauth_app, redirect_uri):
             return jsonify({
                 "error": "invalid_redirect_uri",
                 "details": "The redirect URI must exactly match one of the registered URIs"
@@ -2034,7 +2026,7 @@ def oauth_token():
         return jsonify({"message": "Expired authorization code"}), 400
 
     # Redirect URI must match both a registered URI and the one used at authorize time
-    if redirect_uri not in [u.strip() for u in oauth_app.redirect_uri.split(',')]:
+    if not is_registered_redirect_uri(oauth_app, redirect_uri):
         return jsonify({"message": "Invalid redirect_uri"}), 400
 
     if oauth_code.redirect_uri != redirect_uri:
@@ -2386,9 +2378,8 @@ def create_developer_app():
         return jsonify({"message": "You can only have up to 10 redirect URIs"}), 400
 
     for uri in redirect_uris:
-        parsed_uri = urlparse(uri)
-        if not all([parsed_uri.scheme, parsed_uri.netloc]):
-            return jsonify({"message": f"Invalid redirect URI: {uri}"}), 400
+        if not validate_redirect_uri_for_registration(uri):
+            return jsonify({"message": f"Invalid redirect URI: {uri}. Redirect URIs must use https (http is only allowed for localhost)"}), 400
 
     try:
         new_app = OAuthApp(
@@ -2487,9 +2478,8 @@ def update_developer_app(app_id):
         return jsonify({"message": "You can only have up to 10 redirect URIs"}), 400
 
     for uri in redirect_uris:
-        parsed_uri = urlparse(uri)
-        if not all([parsed_uri.scheme, parsed_uri.netloc]):
-            return jsonify({"message": f"Invalid redirect URI: {uri}"}), 400
+        if not validate_redirect_uri_for_registration(uri):
+            return jsonify({"message": f"Invalid redirect URI: {uri}. Redirect URIs must use https (http is only allowed for localhost)"}), 400
 
     app_to_update.name = name
     app_to_update.short_name = short_name
@@ -3222,7 +3212,11 @@ def admin_edit_app(app_id):
         if "name" in update_data:
             oauth_app.name = update_data["name"]
         if "redirect_uri" in update_data:
-            oauth_app.redirect_uri = update_data["redirect_uri"]
+            new_redirect_uris = [uri.strip() for uri in str(update_data["redirect_uri"]).split(',')]
+            invalid_uris = [uri for uri in new_redirect_uris if not validate_redirect_uri_for_registration(uri)]
+            if invalid_uris:
+                return jsonify({"message": f"Invalid redirect URI: {invalid_uris[0]}. Redirect URIs must use https (http is only allowed for localhost)"}), 400
+            oauth_app.redirect_uri = ",".join(new_redirect_uris)
         if "website" in update_data:
             oauth_app.website = update_data["website"]
         
