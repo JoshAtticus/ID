@@ -190,7 +190,7 @@ def openid_configuration():
         "grant_types_supported": ["authorization_code"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"],
-        "scopes_supported": list(OAUTH_SCOPES.keys()),
+        "scopes_supported": [s for s in OAUTH_SCOPES.keys() if s != "profile"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
         "claims_supported": ["sub", "name", "email", "email_verified", "picture", "birthdate"],
         "code_challenge_methods_supported": ["S256"],
@@ -2605,9 +2605,19 @@ def get_launcher_apps():
     user_id = None
     token = raw_token[7:].strip() if raw_token.startswith("Bearer ") else raw_token.strip()
 
-    # 1. Try OAuth access token (for external apps)
+    # 1. Try OAuth access token (for external apps — verified apps only)
     oauth_auth = OAuthAuthorization.query.filter_by(access_token=token).first()
-    if oauth_auth and not oauth_auth.is_access_token_expired():
+    if oauth_auth:
+        if oauth_auth.is_access_token_expired() or oauth_access_token_expired(oauth_auth):
+            return _add_cors_headers(jsonify({"error": "invalid_token", "message": "Access token has expired"})), 401
+        caller_app = OAuthApp.query.get(oauth_auth.app_id)
+        if not caller_app or caller_app.banned:
+            return _add_cors_headers(jsonify({"error": "unauthorized_client", "message": "Application is not authorized"})), 403
+        if not caller_app.verified:
+            return _add_cors_headers(jsonify({
+                "error": "unverified_client",
+                "message": "The Apps Launcher API is only available to verified applications"
+            })), 403
         user_id = oauth_auth.user_id
     else:
         # 2. Fall back to JoshAtticusID session JWT
@@ -3293,6 +3303,11 @@ def check_is_admin():
 
 @app.route("/developer")
 def developer_dashboard():
+    return send_from_directory("static/dist", "index.html")
+
+
+@app.route("/developer/docs")
+def developer_docs():
     return send_from_directory("static/dist", "index.html")
 
 

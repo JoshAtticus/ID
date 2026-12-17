@@ -5,6 +5,7 @@
   import AuthorizePage from './pages/AuthorizePage.svelte';
   import DashboardPage from './pages/DashboardPage.svelte';
   import DeveloperPage from './pages/DeveloperPage.svelte';
+  import DeveloperDocsPage from './pages/DeveloperDocsPage.svelte';
   import AdminPage from './pages/AdminPage.svelte';
   import LegalPage from './pages/LegalPage.svelte';
 
@@ -21,6 +22,8 @@
   <DashboardPage />
 {:else if path === '/developer'}
   <DeveloperPage />
+{:else if path === '/developer/docs'}
+  <DeveloperDocsPage />
 {:else if path === '/admin'}
   <AdminPage />
 {:else if path === '/legal'}

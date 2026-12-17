@@ -29,6 +29,12 @@
   let createdClientId = $state('');
   let createdSecret = $state('');
 
+  // Confirmation modal
+  let confirmAction = $state<'regenerate' | 'delete' | null>(null);
+  let confirmApp = $state<any>(null);
+  let confirmLoading = $state(false);
+  let confirmError = $state('');
+
   async function loadApps() {
     if (!getToken()) {
       router.navigate('/?reason=invalid_token', { replace: true });
@@ -126,9 +132,10 @@
         return;
       }
       formOpen = false;
-      if (!editingAppId && data.client_secret) {
-        createdClientId = data.client_id;
-        createdSecret = data.client_secret;
+      const created = data.app || data;
+      if (!editingAppId && created.client_secret) {
+        createdClientId = created.client_id;
+        createdSecret = created.client_secret;
         secretModalOpen = true;
       }
       await loadApps();
@@ -137,22 +144,52 @@
     }
   }
 
-  async function regenerateSecret(app: any) {
-    const res = await apiFetch(`/account/developer/apps/${app.id}/regenerate-secret`, {
-      method: 'POST'
-    });
-    if (res.ok) {
-      const data = await res.json();
-      createdClientId = app.client_id;
-      createdSecret = data.client_secret;
-      secretModalOpen = true;
-    }
+  function openConfirm(action: 'regenerate' | 'delete', app: any) {
+    confirmAction = action;
+    confirmApp = app;
+    confirmError = '';
   }
 
-  async function deleteApp(appId: string) {
-    const res = await apiFetch(`/account/developer/apps/${appId}`, { method: 'DELETE' });
-    if (res.ok) {
-      apps = apps.filter((a) => a.id !== appId);
+  function closeConfirm() {
+    if (confirmLoading) return;
+    confirmAction = null;
+    confirmApp = null;
+    confirmError = '';
+  }
+
+  async function executeConfirm() {
+    if (!confirmAction || !confirmApp) return;
+    confirmLoading = true;
+    confirmError = '';
+    try {
+      if (confirmAction === 'regenerate') {
+        const res = await apiFetch(`/account/developer/apps/${confirmApp.id}/regenerate-secret`, {
+          method: 'POST'
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          confirmError = data.message || 'Could not regenerate client secret.';
+          return;
+        }
+        createdClientId = confirmApp.client_id;
+        createdSecret = data.client_secret;
+        confirmAction = null;
+        confirmApp = null;
+        secretModalOpen = true;
+      } else if (confirmAction === 'delete') {
+        const targetId = confirmApp.id;
+        const res = await apiFetch(`/account/developer/apps/${targetId}`, { method: 'DELETE' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          confirmError = data.message || 'Could not delete application.';
+          return;
+        }
+        apps = apps.filter((a) => a.id !== targetId);
+        confirmAction = null;
+        confirmApp = null;
+      }
+    } finally {
+      confirmLoading = false;
     }
   }
 
@@ -172,6 +209,10 @@
       <h1 class="wordmark">Developer Portal</h1>
     </div>
     <div class="bar-right">
+      <Button variant="tonal" onclick={() => router.navigate('/developer/docs')}>
+        <span class="material-symbols-rounded" style="font-size: 18px;">menu_book</span>
+        Documentation
+      </Button>
       <Button onclick={openCreate}>
         <span class="material-symbols-rounded" style="font-size: 18px;">add</span>
         New Application
@@ -230,8 +271,8 @@
                   <input type="file" accept="image/png" hidden onchange={(e) => uploadIcon(app.id, e)} />
                   <span>{app.icon ? 'Change 1:1 PNG' : 'Upload 1:1 PNG'}</span>
                 </label>
-                <Button variant="outlined" onclick={() => regenerateSecret(app)}>Regenerate Secret</Button>
-                <Button variant="danger" onclick={() => deleteApp(app.id)}>Delete</Button>
+                <Button variant="outlined" onclick={() => openConfirm('regenerate', app)}>Regenerate Secret</Button>
+                <Button variant="danger" onclick={() => openConfirm('delete', app)}>Delete</Button>
               </div>
             </div>
           {/each}
@@ -240,12 +281,47 @@
     </section>
 
     <section class="card docs-card">
-      <h3>OAuth 2.0 / OpenID Connect Endpoints</h3>
-      <div class="endpoint-list">
-        <div><strong>Discovery:</strong> <code>/.well-known/openid-configuration</code></div>
-        <div><strong>Authorization:</strong> <code>/oauth/authorize</code></div>
-        <div><strong>Token:</strong> <code>/oauth/token</code></div>
-        <div><strong>UserInfo:</strong> <code>/oauth/userinfo</code></div>
+      <div class="docs-card-header">
+        <div>
+          <h3>Developer Documentation</h3>
+          <p class="muted" style="margin: 4px 0 0;">
+            Full guides for app setup, verification, OAuth 2.0 + PKCE, OpenID Connect, token management, and the Apps Launcher API.
+          </p>
+        </div>
+        <Button onclick={() => router.navigate('/developer/docs')}>
+          <span class="material-symbols-rounded" style="font-size: 18px;">menu_book</span>
+          Open Full Docs
+        </Button>
+      </div>
+      <div class="docs-quick-links">
+        <button type="button" class="docs-link-tile" onclick={() => router.navigate('/developer/docs#creating-app')}>
+          <span class="material-symbols-rounded">add_box</span>
+          <div>
+            <strong>Creating an App</strong>
+            <span>Fields, redirect URIs, icons &amp; secrets</span>
+          </div>
+        </button>
+        <button type="button" class="docs-link-tile" onclick={() => router.navigate('/developer/docs#verification')}>
+          <span class="material-symbols-rounded">verified</span>
+          <div>
+            <strong>Verification &amp; Featured</strong>
+            <span>Requirements, badges &amp; launcher eligibility</span>
+          </div>
+        </button>
+        <button type="button" class="docs-link-tile" onclick={() => router.navigate('/developer/docs#oauth-flow')}>
+          <span class="material-symbols-rounded">lock</span>
+          <div>
+            <strong>OAuth 2.0 &amp; OIDC</strong>
+            <span>PKCE, JWKS, scopes, tokens &amp; UserInfo</span>
+          </div>
+        </button>
+        <button type="button" class="docs-link-tile" onclick={() => router.navigate('/developer/docs#apps-launcher')}>
+          <span class="material-symbols-rounded">apps</span>
+          <div>
+            <strong>Apps Launcher API</strong>
+            <span>Integrate the 9-dot switcher for verified apps</span>
+          </div>
+        </button>
       </div>
     </section>
   {/if}
@@ -285,6 +361,37 @@
   </div>
   {#snippet actions()}
     <Button onclick={() => (secretModalOpen = false)}>Done</Button>
+  {/snippet}
+</Dialog>
+
+<Dialog
+  open={confirmAction !== null}
+  title={confirmAction === 'delete' ? 'Delete Application?' : 'Regenerate Client Secret?'}
+  onclose={closeConfirm}
+>
+  {#if confirmAction === 'delete'}
+    <p style="margin-top: 0;">
+      Are you sure you want to delete <strong>{confirmApp?.name}</strong>?
+    </p>
+    <p style="margin-bottom: 0;">
+      <strong>Warning:</strong> This action cannot be undone and will immediately revoke access for all users.
+    </p>
+  {:else if confirmAction === 'regenerate'}
+    <p style="margin-top: 0;">
+      Are you sure you want to regenerate the client secret for <strong>{confirmApp?.name}</strong>?
+    </p>
+    <p style="margin-bottom: 0;">
+      <strong>Warning:</strong> This action cannot be undone. Your previous client secret will immediately stop working, and any applications using it will need to be updated.
+    </p>
+  {/if}
+  {#if confirmError}
+    <p class="err-text" style="margin-top: 12px;">{confirmError}</p>
+  {/if}
+  {#snippet actions()}
+    <Button variant="tonal" disabled={confirmLoading} onclick={closeConfirm}>Cancel</Button>
+    <Button variant="danger" loading={confirmLoading} onclick={executeConfirm}>
+      {confirmAction === 'delete' ? 'Delete Application' : 'Regenerate Secret'}
+    </Button>
   {/snippet}
 </Dialog>
 
@@ -415,14 +522,64 @@
     margin-top: 16px;
   }
 
-  .docs-card h3 {
-    margin: 0 0 14px;
+  .docs-card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
   }
 
-  .endpoint-list {
+  .docs-card h3 {
+    margin: 0;
+  }
+
+  .docs-quick-links {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     gap: 12px;
+  }
+
+  .docs-link-tile {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 14px 16px;
+    border-radius: var(--md-sys-shape-corner-medium);
+    border: 1px solid rgba(196, 198, 208, 0.1);
+    background-color: var(--md-sys-color-surface-container-high);
+    color: var(--md-sys-color-on-surface);
+    font-family: var(--md-sys-typescale-font);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.16s, border-color 0.16s, transform 0.16s;
+  }
+
+  .docs-link-tile:hover {
+    background-color: var(--md-sys-color-surface-container-highest);
+    border-color: rgba(168, 199, 250, 0.3);
+    transform: translateY(-1px);
+  }
+
+  .docs-link-tile .material-symbols-rounded {
+    font-size: 22px;
+    color: var(--md-sys-color-primary);
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .docs-link-tile strong {
+    display: block;
+    font-size: 14px;
+    margin-bottom: 2px;
+  }
+
+  .docs-link-tile span {
+    display: block;
+    font-size: 12.5px;
+    color: var(--md-sys-color-on-surface-variant);
+    line-height: 1.4;
   }
 
   .stack-form {
