@@ -103,10 +103,10 @@
       appName = app.name || '';
       appVerified = Boolean(app.verified);
 
-      const scopeList = scopeParam
-        .split(' ')
-        .filter((s) => s.trim() !== '' && s.trim() !== 'profile');
-      if (scopeList.includes('openid')) {
+      const requestedScopes = scopeParam.split(/\s+/).filter(Boolean);
+      const hasOpenIdScope = requestedScopes.includes('openid');
+      const scopeList = requestedScopes.filter((scope) => scope !== 'profile' && scope !== 'openid');
+      if (hasOpenIdScope) {
         for (const item of ['name', 'email', 'dob', 'profile_picture']) {
           if (!scopeList.includes(item)) scopeList.push(item);
         }

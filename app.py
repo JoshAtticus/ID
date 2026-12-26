@@ -580,6 +580,13 @@ def render_legacy_authorize_page(oauth_app, client_id, redirect_uri, scope, stat
     verified_badge = '<span class="badge">VERIFIED</span>' if (oauth_app and oauth_app.verified) else ''
 
     requested_scopes = scope.split() if scope else []
+    has_openid_scope = "openid" in requested_scopes
+    requested_scopes = [s for s in requested_scopes if s not in {"openid", "profile"}]
+    if has_openid_scope:
+        for s in ("name", "email", "dob", "profile_picture"):
+            if s not in requested_scopes:
+                requested_scopes.append(s)
+
     scopes_html = ""
     for s in requested_scopes:
         desc = OAUTH_SCOPES.get(s, s)
