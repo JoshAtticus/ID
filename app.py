@@ -164,8 +164,8 @@ OAUTH_SCOPES = {
     "dob": "Access your date of birth",
     "email": "Access your email address",
     "profile_picture": "Access your profile picture",
-    "openid": "OpenID Connect authentication (gives access to your name, email, date of birth, and profile picture)",
-    "profile": "Access your basic profile information (gives access to your name, email, date of birth, and profile picture)",
+    "openid": "OpenID Connect authentication",
+    "profile": "OpenID Connect profile scope (grants no permissions)",
 }
 
 
@@ -579,18 +579,15 @@ def render_legacy_authorize_page(oauth_app, client_id, redirect_uri, scope, stat
     app_name = oauth_app.name if oauth_app else "Unknown Application"
     verified_badge = '<span class="badge">VERIFIED</span>' if (oauth_app and oauth_app.verified) else ''
 
-    requested_scopes = scope.split() if scope else []
-    has_openid_scope = "openid" in requested_scopes
-    requested_scopes = [s for s in requested_scopes if s not in {"openid", "profile"}]
-    if has_openid_scope:
-        for s in ("name", "email", "dob", "profile_picture"):
-            if s not in requested_scopes:
-                requested_scopes.append(s)
+    requested_scopes = [s for s in (scope.split() if scope else []) if s not in {"openid", "profile"}]
 
     scopes_html = ""
-    for s in requested_scopes:
-        desc = OAUTH_SCOPES.get(s, s)
-        scopes_html += f'<li class="scope-item">{escape(desc)}</li>\n'
+    if requested_scopes:
+        for s in requested_scopes:
+            desc = OAUTH_SCOPES.get(s, s)
+            scopes_html += f'<li class="scope-item">{escape(desc)}</li>\n'
+    else:
+        scopes_html = '<li class="scope-item">Verify your identity (no personal data requested)</li>\n'
 
     user_bar = f'<div class="user-signed-in">Signed in as <strong>{escape(user.email)}</strong></div>' if user else ''
     error_box = f'<div class="error-message"><strong>Error:</strong> {escape(error)}</div>' if error else ''
@@ -2100,14 +2097,14 @@ def oauth_token():
             "iat": datetime.now(timezone.utc),
         }
         
-        if "name" in scopes_list or "openid" in scopes_list:
+        if "name" in scopes_list:
             id_token_payload["name"] = user.full_name
-        if "email" in scopes_list or "openid" in scopes_list:
+        if "email" in scopes_list:
             id_token_payload["email"] = user.email
             id_token_payload["email_verified"] = user.email_verified
-        if "dob" in scopes_list or "openid" in scopes_list:
+        if "dob" in scopes_list:
             id_token_payload["birthdate"] = user.dob.strftime("%Y-%m-%d")
-        if "profile_picture" in scopes_list or "openid" in scopes_list:
+        if "profile_picture" in scopes_list:
             if user.profile_picture:
                 id_token_payload["picture"] = f"{base_url}/static/uploads/{user.profile_picture}"
             else:
@@ -2206,14 +2203,14 @@ def oauth_userinfo():
     response = {
         "sub": str(user.id)
     }
-    if "name" in scopes or "openid" in scopes:
+    if "name" in scopes:
         response["name"] = user.full_name
-    if "dob" in scopes or "openid" in scopes:
+    if "dob" in scopes:
         response["birthdate"] = user.dob.strftime("%Y-%m-%d")
-    if "email" in scopes or "openid" in scopes:
+    if "email" in scopes:
         response["email"] = user.email
         response["email_verified"] = user.email_verified
-    if "profile_picture" in scopes or "openid" in scopes:
+    if "profile_picture" in scopes:
         if user.profile_picture:
             response["picture"] = f"https://id.joshattic.us/static/uploads/{user.profile_picture}"
         else:

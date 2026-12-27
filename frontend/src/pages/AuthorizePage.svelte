@@ -104,13 +104,7 @@
       appVerified = Boolean(app.verified);
 
       const requestedScopes = scopeParam.split(/\s+/).filter(Boolean);
-      const hasOpenIdScope = requestedScopes.includes('openid');
       const scopeList = requestedScopes.filter((scope) => scope !== 'profile' && scope !== 'openid');
-      if (hasOpenIdScope) {
-        for (const item of ['name', 'email', 'dob', 'profile_picture']) {
-          if (!scopeList.includes(item)) scopeList.push(item);
-        }
-      }
 
       const descriptions: Record<string, string> = app.scope_descriptions || {};
       scopes = scopeList.map((key) => ({ key, label: descriptions[key] || key }));
@@ -160,12 +154,19 @@
       <div class="scope-box">
         <h3>This app will be able to:</h3>
         <div class="scope-list">
-          {#each scopes as s}
+          {#if scopes.length > 0}
+            {#each scopes as s}
+              <div class="scope-item">
+                <span class="material-symbols-rounded filled check-icon">check_circle</span>
+                <span>{s.label}</span>
+              </div>
+            {/each}
+          {:else}
             <div class="scope-item">
               <span class="material-symbols-rounded filled check-icon">check_circle</span>
-              <span>{s.label}</span>
+              <span>Verify your identity (no personal data requested)</span>
             </div>
-          {/each}
+          {/if}
         </div>
       </div>
 

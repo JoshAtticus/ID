@@ -348,16 +348,27 @@
                 appInfo.appendChild(p);
 
                 const scopeItems = document.getElementById('scope-items');
-                let scopes = params.get('scope').split(' ').filter(s => s.trim() !== '');
+                const scopes = (params.get('scope') || '')
+                    .split(/\s+/)
+                    .filter(s => s && s !== 'openid' && s !== 'profile');
 
-                // Expand openid and profile scopes to explicitly show all information granted
-                if (scopes.includes('openid') || scopes.includes('profile')) {
-                    const implicitScopes = ['name', 'email', 'dob', 'profile_picture'];
-                    implicitScopes.forEach(item => {
-                        if (!scopes.includes(item)) {
-                            scopes.push(item);
-                        }
-                    });
+                if (scopes.length === 0) {
+                    const div = document.createElement('div');
+                    div.className = 'scope-item';
+
+                    const checkbox = document.createElement('input');
+                    checkbox.type = 'checkbox';
+                    checkbox.id = 'identity-only';
+                    checkbox.checked = true;
+                    checkbox.disabled = true;
+
+                    const label = document.createElement('label');
+                    label.setAttribute('for', 'identity-only');
+                    label.textContent = 'Verify your identity (no personal data requested)';
+
+                    div.appendChild(checkbox);
+                    div.appendChild(label);
+                    scopeItems.appendChild(div);
                 }
 
                 scopes.forEach(scope => {

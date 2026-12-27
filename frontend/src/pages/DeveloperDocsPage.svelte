@@ -481,7 +481,11 @@
             <tbody>
               <tr>
                 <td><code>openid</code></td>
-                <td>RS256 <code>id_token</code>, <code>sub</code>, <code>name</code>, <code>email</code>, <code>email_verified</code>, <code>birthdate</code>, <code>picture</code></td>
+                <td>RS256 <code>id_token</code> with <code>iss</code>, <code>sub</code>, <code>aud</code>, <code>exp</code>, <code>iat</code> only (grants no personal data permissions on its own)</td>
+              </tr>
+              <tr>
+                <td><code>profile</code></td>
+                <td>Accepted for OIDC compatibility; grants no permissions on its own</td>
               </tr>
               <tr>
                 <td><code>name</code></td>
