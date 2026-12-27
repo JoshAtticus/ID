@@ -49,7 +49,12 @@ db = SQLAlchemy(app)
 
 trusted_proxy_count = int(os.environ.get("TRUSTED_PROXY_COUNT", 0))
 if trusted_proxy_count:
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=trusted_proxy_count)
+    app.wsgi_app = ProxyFix(
+        app.wsgi_app,
+        x_for=trusted_proxy_count,
+        x_proto=trusted_proxy_count,
+        x_host=trusted_proxy_count,
+    )
 
 limiter = Limiter(
     get_remote_address,
@@ -116,27 +121,36 @@ with app.app_context():
 os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 os.makedirs("instance", exist_ok=True)
 
-# Generate or load RSA key for RS256 signing
+# Generate or load RSA key for RS256 signing (atomic creation avoids multi-worker race)
 jwt_key_path = "instance/jwt-rs256.pem"
 if not os.path.exists(jwt_key_path):
-    private_key = rsa.generate_private_key(
+    tmp_key_path = f"{jwt_key_path}.{os.getpid()}.tmp"
+    generated_key = rsa.generate_private_key(
         public_exponent=65537,
         key_size=2048,
         backend=default_backend()
     )
-    with open(jwt_key_path, "wb") as f:
-        f.write(private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption()
-        ))
-else:
-    with open(jwt_key_path, "rb") as f:
-        private_key = serialization.load_pem_private_key(
-            f.read(),
-            password=None,
-            backend=default_backend()
-        )
+    pem_bytes = generated_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption()
+    )
+    with open(tmp_key_path, "wb") as f:
+        f.write(pem_bytes)
+    try:
+        os.link(tmp_key_path, jwt_key_path)
+    except FileExistsError:
+        pass
+    finally:
+        if os.path.exists(tmp_key_path):
+            os.remove(tmp_key_path)
+
+with open(jwt_key_path, "rb") as f:
+    private_key = serialization.load_pem_private_key(
+        f.read(),
+        password=None,
+        backend=default_backend()
+    )
 
 app.config["JWT_PRIVATE_KEY"] = private_key
 app.config["JWT_PUBLIC_KEY"] = private_key.public_key()
@@ -169,14 +183,19 @@ OAUTH_SCOPES = {
 }
 
 
-@app.route("/.well-known/openid-configuration", methods=["GET"])
-def openid_configuration():
-    # Ensure returned base_url always uses https
-    base = request.url_root.rstrip('/')
+def get_public_base_url():
+    """Return the canonical HTTPS issuer/base URL so discovery and id_token.iss always match."""
+    base = request.url_root.rstrip("/") if request.url_root else "https://id.joshattic.us"
     if base.startswith("http://"):
         base = "https://" + base.split("://", 1)[1]
     elif not base.startswith("https://"):
         base = "https://" + base
+    return base
+
+
+@app.route("/.well-known/openid-configuration", methods=["GET"])
+def openid_configuration():
+    base = get_public_base_url()
 
     return jsonify({
         "issuer": base,
@@ -349,6 +368,7 @@ class OAuthCode(db.Model):
     redirect_uri = db.Column(db.String(500), nullable=False)
     scopes = db.Column(db.String(500), nullable=False)
     state = db.Column(db.String(255))
+    nonce = db.Column(db.String(255))  # OIDC nonce echoed in id_token when provided
     code_challenge = db.Column(db.String(128))  # PKCE S256 challenge (optional for confidential clients)
     code_challenge_method = db.Column(db.String(10))
     created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -566,7 +586,7 @@ def oauth_authorize_csrf_token(session_token, client_id, redirect_uri, scope, st
     message = "\x1f".join(["oauth-authorize", session_token or "", client_id or "", redirect_uri or "", scope or "", state or ""])
     return hmac.new(app.config["SECRET_KEY"].encode(), message.encode(), hashlib.sha256).hexdigest()
 
-def render_legacy_authorize_page(oauth_app, client_id, redirect_uri, scope, state, user=None, error=None, csrf_token=""):
+def render_legacy_authorize_page(oauth_app, client_id, redirect_uri, scope, state, user=None, error=None, csrf_token="", nonce=""):
     filepath = os.path.join(app.root_path, "static", "legacy_authorize.html")
     with open(filepath, "r", encoding="utf-8") as f:
         html = f.read()
@@ -599,6 +619,7 @@ def render_legacy_authorize_page(oauth_app, client_id, redirect_uri, scope, stat
     html = html.replace("<!--REDIRECT_URI-->", str(escape(redirect_uri)))
     html = html.replace("<!--SCOPE-->", str(escape(scope or "")))
     html = html.replace("<!--STATE-->", str(escape(state or "")))
+    html = html.replace("<!--NONCE-->", str(escape(nonce or "")))
     html = html.replace("<!--CSRF_TOKEN-->", str(escape(csrf_token or "")))
     html = html.replace("<!--CANCEL_URL-->", str(escape(redirect_uri or "#")))
     html = html.replace("<!--USER_INFO_BAR-->", user_bar)
@@ -1736,7 +1757,8 @@ def oauth_authorize():
                 return redirect("/?legacy=1&error=legacy_disabled")
 
             csrf_token = oauth_authorize_csrf_token(token, client_id, redirect_uri, scope, state)
-            return render_legacy_authorize_page(oauth_app, client_id, redirect_uri, scope, state, user=user, csrf_token=csrf_token)
+            nonce = request.args.get("nonce") or ""
+            return render_legacy_authorize_page(oauth_app, client_id, redirect_uri, scope, state, user=user, csrf_token=csrf_token, nonce=nonce)
 
         return send_from_directory("static/dist", "index.html")
 
@@ -1789,8 +1811,9 @@ def oauth_authorize():
         if not is_registered_redirect_uri(oauth_app, redirect_uri):
             return jsonify({"error": "invalid_redirect_uri"}), 400
 
-        # PKCE (RFC 7636): capture the S256 challenge if the client sent one
+        # PKCE (RFC 7636) & OIDC nonce
         params_source = request.json if request.is_json else request.form
+        nonce = (params_source.get("nonce") or "").strip() or None
         code_challenge = params_source.get("code_challenge")
         code_challenge_method = params_source.get("code_challenge_method", "S256")
         if code_challenge:
@@ -1811,6 +1834,7 @@ def oauth_authorize():
             redirect_uri=redirect_uri,
             scopes=scope,
             state=state,
+            nonce=nonce,
             code_challenge=code_challenge,
             code_challenge_method="S256" if code_challenge else None,
             expires_at=expires_at
@@ -2088,7 +2112,7 @@ def oauth_token():
     scopes_list = oauth_code.scopes.split()
     if "openid" in scopes_list:
         user = User.query.get(oauth_code.user_id)
-        base_url = request.url_root.rstrip('/') if request.url_root else "https://id.joshattic.us"
+        base_url = get_public_base_url()
         id_token_payload = {
             "iss": base_url,
             "sub": str(user.id),
@@ -2096,6 +2120,8 @@ def oauth_token():
             "exp": datetime.now(timezone.utc) + timedelta(hours=1),
             "iat": datetime.now(timezone.utc),
         }
+        if oauth_code.nonce:
+            id_token_payload["nonce"] = oauth_code.nonce
         
         if "name" in scopes_list:
             id_token_payload["name"] = user.full_name
@@ -2211,10 +2237,11 @@ def oauth_userinfo():
         response["email"] = user.email
         response["email_verified"] = user.email_verified
     if "profile_picture" in scopes:
+        base_url = get_public_base_url()
         if user.profile_picture:
-            response["picture"] = f"https://id.joshattic.us/static/uploads/{user.profile_picture}"
+            response["picture"] = f"{base_url}/static/uploads/{user.profile_picture}"
         else:
-            response["picture"] = "https://id.joshattic.us/static/uploads/default.png"
+            response["picture"] = f"{base_url}/static/uploads/default.png"
     return jsonify(response)
 
 

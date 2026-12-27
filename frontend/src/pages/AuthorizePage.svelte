@@ -31,6 +31,7 @@
       scope: params.get('scope'),
       redirect_uri: params.get('redirect_uri'),
       state: params.get('state'),
+      nonce: params.get('nonce'),
       code_challenge: params.get('code_challenge'),
       code_challenge_method: params.get('code_challenge_method'),
       token
